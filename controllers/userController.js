@@ -8,7 +8,7 @@ const Report = require("../models/Report");
 const { sendMatchNotification, sendMessageNotification, sendLikeNotification } = require('../notificationService');
 const { consumeSuperLike, refundSuperLike, isPremiumActive } = require('../utils/superLikes');
 const { sendReportEmail } = require("../utils/sendReportEmail"); // prilagodi putanju ako je fajl drugde
-const mongoose = require('mongoose'); // Ensure mongoose is imported
+const mongoose = require('mongoose');
 
 // Rewind (poništavanje poslednjeg swipe-a): true = samo Premium, false = svi korisnici
 const REWIND_REQUIRES_PREMIUM = true;
@@ -16,6 +16,39 @@ const REWIND_REQUIRES_PREMIUM = true;
 // Kad je slider udaljenosti na ovoj vrednosti (ili većoj), geo filter se NE primenjuje
 // (znači "bez ograničenja"). Postavi na maksimum svog slidera u aplikaciji.
 const UNLIMITED_KM = 200;
+
+// Najviše profila u jednom odgovoru za swipe špil / listu korisnika.
+const MAX_POTENTIAL_MATCHES = 200;
+
+// Polja koja drugi korisnici smeju da vide u tuđem profilu (bez emaila, fcmToken-a,
+// lista likes/dislikes/blockedUsers/matches i bez koordinata).
+const PUBLIC_PROFILE_FIELDS = `
+  fullName
+  profilePictures
+  avatar
+  birthDate
+  bio
+  relationshipType
+  interests
+  height
+  languages
+  horoscope
+  familyPlans
+  communicationStyle
+  loveStyle
+  pets
+  drinks
+  smokes
+  workout
+  diet
+  jobTitle
+  education
+  location
+  locationCity
+  showLocation
+  gender
+  sexualOrientation
+`;
 
 const {
   moderateText,
@@ -34,14 +67,17 @@ const REPORT_REASONS = [
   "Other",
 ];
 
+// Lažni hash: login uvek radi bcrypt.compare, pa vreme odgovora ne otkriva da li nalog postoji.
+const DUMMY_HASH = bcrypt.hashSync("dummy-password-for-timing", 10);
+
 const isMongoConnected = () => mongoose.connection.readyState === 1;
+const isValidId = (id) => typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
 
 // ================= HELPER FUNKCIJE =================
 function tryParseJSON(value) {
   if (typeof value !== "string") return value;
   try {
-    const parsed = JSON.parse(value);
-    return parsed;
+    return JSON.parse(value);
   } catch (e) {
     return value;
   }
@@ -63,7 +99,7 @@ async function safely(label, fn) {
   try {
     await fn();
   } catch (e) {
-    console.error(`[swipeAction] ${label} failed:`, e.message);
+    console.error(`[Controller] ${label} failed:`, e.message);
   }
 }
 
@@ -76,9 +112,13 @@ async function getLikedByMeIds(userId, candidateIds = null) {
   return docs.map((d) => d._id);
 }
 
+// Svi koji su u nekom smeru blokirani sa mnom (ja njih ili oni mene).
+async function getBlockedEitherWayIds(user) {
+  const usersWhoBlockedMe = await User.find({ blockedUsers: user._id }).select("_id").lean();
+  return [...(user.blockedUsers || []), ...usersWhoBlockedMe.map((u) => u._id)];
+}
+
 // Vrati postojeću konverzaciju para ili napravi novu.
-// Koristi Conversation.findOrCreateForPair ako je model ažuriran (bez duplikata pri trci),
-// a inače pada na staro ponašanje, pa ništa ne puca ni ako model još nije zamenjen.
 async function getOrCreateConversation(userA, userB, participants) {
   if (typeof Conversation.findOrCreateForPair === "function") {
     return Conversation.findOrCreateForPair(userA, userB, participants);
@@ -88,7 +128,6 @@ async function getOrCreateConversation(userA, userB, participants) {
     "participants.user": { $all: [userA, userB] },
   });
   if (!conversation) {
-    console.log("💬 Kreiram novu konverzaciju za match");
     conversation = await Conversation.create({
       participants: participants || [{ user: userA }, { user: userB }],
     });
@@ -128,10 +167,8 @@ function buildGeoFilter(user, query, defaultDistanceKm = 200) {
   };
 }
 
-// Primeni geo filter na upit: profili u radijusu + profili bez poznate lokacije
-// (test nalozi, korisnici koji su odbili dozvolu). $near ne može u $or, pa se
-// koristi $geoWithin, što znači da rezultati nisu sortirani po udaljenosti.
-// Kad svi nalozi dobiju lokaciju, može se vratiti na strogi $near (buildGeoFilter).
+// Primeni geo filter na upit: profili u radijusu + profili bez poznate lokacije.
+// $near ne može u $or, pa se koristi $geoWithin (rezultati nisu sortirani po udaljenosti).
 // Vraća true ako je filter primenjen.
 function applyGeoFilter(filter, geoFilter) {
   if (!geoFilter) return false;
@@ -157,8 +194,7 @@ function isValidCoords(c) {
 }
 
 // Udaljenost u km (zaokružena na ceo broj) ili null ako nema validnih koordinata.
-// Ispod 1 km vraća 0 (aplikacija prikazuje "manje od 1 km").
-// Haversine formula (vazdušna linija).
+// Ispod 1 km vraća 0 (aplikacija prikazuje "manje od 1 km"). Haversine (vazdušna linija).
 function distanceBetween(myCoords, theirLocation) {
   const theirCoords = theirLocation?.coordinates;
   if (!isValidCoords(myCoords) || !isValidCoords(theirCoords)) return null;
@@ -184,15 +220,61 @@ function withDistance(profile, myCoords) {
   return profile;
 }
 
+// Pretvara profil iz baze u oblik bezbedan za slanje drugim korisnicima:
+// dodaje distanceKm (server računa), a tačne koordinate NE napuštaju server.
+// Grad se šalje samo ako je korisnik uključio showLocation.
+function toPublicProfile(doc, myCoords) {
+  withDistance(doc, myCoords); // mora pre brisanja location
+  const city = doc.showLocation ? doc.locationCity || null : null;
+  delete doc.location;
+  doc.locationCity = city;
+  if (city) doc.location = { locationCity: city };
+  return doc;
+}
+
+// Atomski upis match-a u OBA dokumenta, bez user.save() (nema VersionError).
+// Vraća true samo za JEDAN od dva istovremena zahteva: pobednik šalje push/socket.
+async function finalizeMatch(userId, targetId) {
+  const userIsFirst = String(userId) <= String(targetId);
+  const firstId = userIsFirst ? userId : targetId;
+  const secondId = userIsFirst ? targetId : userId;
+
+  const buildUpdate = (otherId, isSwiper) => ({
+    $addToSet: { matches: otherId },
+    $pull: { likes: otherId, superLikedBy: otherId },
+    // Match se ne može poništiti (Rewind), pa se briše zapis o poslednjem swipe-u
+    ...(isSwiper && { $unset: { lastSwipe: "" } }),
+  });
+
+  const first = await User.updateOne(
+    { _id: firstId, matches: { $ne: secondId } },
+    buildUpdate(secondId, userIsFirst)
+  );
+  if (first.modifiedCount === 0) return false; // neko drugi je već završio match
+
+  await User.updateOne({ _id: secondId }, buildUpdate(firstId, !userIsFirst));
+  return true;
+}
+
 // ================= LOGIN =================
 exports.login = async (req, res) => {
   try {
     const { email, password } = req.body;
-    const user = await User.findOne({ email }).select("+password");
-    if (!user) return res.status(404).json({ message: "User not found" });
 
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) return res.status(400).json({ message: "Incorrect password" });
+    // Objekat umesto stringa (npr. {"$ne": ""}) bi prošao kroz Mongo upit
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
+      return res.status(400).json({ message: "Email and password are required" });
+    }
+
+    const user = await User.findOne({ email }).select("+password");
+
+    // Uvek radi compare (i sa lažnim hashom) da vreme odgovora ne otkriva postojanje naloga
+    const hash = user && typeof user.password === "string" ? user.password : DUMMY_HASH;
+    const isMatch = await bcrypt.compare(password, hash);
+
+    if (!user || !user.password || !isMatch) {
+      return res.status(401).json({ message: "Invalid email or password" });
+    }
 
     const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: "20d" });
     const safeUser = user.toObject();
@@ -206,36 +288,44 @@ exports.login = async (req, res) => {
 };
 
 // ================= GET ALL USERS =================
+// Proveri da li ti ova ruta uopšte treba; ako ne, najbolje je ukloniti.
 exports.getAllUsers = async (req, res) => {
   try {
-    const filter = {};
-    console.log('[GET ALL USERS] Query params:', req.query);
-    if (req.query.gender === 'male' || req.query.gender === 'female') {
+    const me = await User.findById(req.user.id).select("blockedUsers").lean();
+    if (!me) return res.status(404).json({ message: "User not found" });
+
+    const excluded = await getBlockedEitherWayIds(me);
+    const filter = { _id: { $nin: [me._id, ...excluded] } };
+
+    if (req.query.gender === "male" || req.query.gender === "female") {
       filter.gender = req.query.gender;
     }
-    console.log('[GET ALL USERS] Filter after gender:', filter);
 
-    if (req.query.maxDistance && req.query.latitude && req.query.longitude) {
-      const maxDistance = Number(req.query.maxDistance) * 1000 || 200000;
-      const lat = Number(req.query.latitude);
-      const lon = Number(req.query.longitude);
+    const lat = Number(req.query.latitude);
+    const lon = Number(req.query.longitude);
+    const hasCoords =
+      req.query.latitude !== undefined && req.query.longitude !== undefined &&
+      Number.isFinite(lat) && Number.isFinite(lon);
+
+    if (req.query.maxDistance && hasCoords) {
       filter.location = {
         $near: {
           $geometry: { type: "Point", coordinates: [lon, lat] },
-          $maxDistance: maxDistance
-        }
+          $maxDistance: Number(req.query.maxDistance) * 1000 || 200000,
+        },
       };
-      console.log('[GET ALL USERS] Geo filter:', JSON.stringify(filter.location, null, 2));
     }
 
-    let users = await User.find(filter, "fullName profilePictures birthDate avatar location locationCity height relationshipType education jobTitle horoscope workout interests pets drinks smokes gender").lean();
-    users = users.map(user => {
-      if (user.location && user.locationCity) {
-        user.location.locationCity = user.locationCity;
-      }
-      return user;
-    });
-    console.log('[GET ALL USERS] Users found:', users.length);
+    let users = await User.find(
+      filter,
+      "fullName profilePictures birthDate avatar location locationCity showLocation height relationshipType education jobTitle horoscope workout interests pets drinks smokes gender"
+    )
+      .limit(MAX_POTENTIAL_MATCHES)
+      .lean();
+
+    const myCoords = hasCoords ? [lon, lat] : null;
+    users = users.map((u) => toPublicProfile(u, myCoords));
+
     res.status(200).json({ users });
   } catch (error) {
     console.error("[Controller] GET ALL USERS - Error:", error);
@@ -269,9 +359,33 @@ exports.getProfile = async (req, res) => {
 // ================= GET PROFILE BY ID =================
 exports.getProfileById = async (req, res) => {
   try {
-    const user = await User.findById(req.params.userId).select('-password').lean();
-    if (!user) return res.status(404).json({ message: "User not found" });
-    res.status(200).json(user);
+    const { userId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ message: "Nevalidan korisnik" });
+    }
+
+    // Svoj profil: pun (bez lozinke)
+    if (String(userId) === String(req.user.id)) {
+      const me = await User.findById(userId).select("-password").lean();
+      if (!me) return res.status(404).json({ message: "User not found" });
+      return res.status(200).json(me);
+    }
+
+    // Tuđ profil: samo javna polja
+    const [viewer, target] = await Promise.all([
+      User.findById(req.user.id).select("location blockedUsers").lean(),
+      User.findById(userId).select(`${PUBLIC_PROFILE_FIELDS} blockedUsers`).lean(),
+    ]);
+    if (!viewer || !target) return res.status(404).json({ message: "User not found" });
+
+    // Blokirani (u bilo kom smeru) se ponašaju kao da ne postoje
+    const blocked =
+      (viewer.blockedUsers || []).some((id) => id.equals(target._id)) ||
+      (target.blockedUsers || []).some((id) => id.equals(viewer._id));
+    if (blocked) return res.status(404).json({ message: "User not found" });
+
+    delete target.blockedUsers;
+    return res.status(200).json(toPublicProfile(target, viewer.location?.coordinates));
   } catch (error) {
     console.error("[Controller] GET PROFILE BY ID - Error:", error);
     res.status(500).json({ message: "Server error" });
@@ -284,12 +398,12 @@ exports.updateProfile = async (req, res) => {
     const userId = req.user.id;
     let updateData = req.body;
 
-    console.log('[UPDATE PROFILE] userId:', userId);
-    console.log('[UPDATE PROFILE] req.body:', JSON.stringify(updateData, null, 2));
+    if (!updateData || typeof updateData !== "object" || Array.isArray(updateData)) {
+      return res.status(400).json({ message: "Nevalidan zahtev" });
+    }
 
     if (updateData.field && updateData.value !== undefined) {
       updateData = { [updateData.field]: updateData.value };
-      console.log('[UPDATE PROFILE] field/value pattern detektovan, updateData:', JSON.stringify(updateData, null, 2));
     }
 
     if (updateData.gender && !['male', 'female', 'other'].includes(updateData.gender)) {
@@ -329,13 +443,22 @@ exports.updateProfile = async (req, res) => {
       }
     });
 
-    if (updateData.locationCity) {
+    // Slobodni tekst mora biti string (objekat bi inače završio kao 500 ili prošao dalje)
+    for (const key of ['bio', 'jobTitle']) {
+      if (finalUpdatePayload[key] !== undefined && typeof finalUpdatePayload[key] !== 'string') {
+        return res.status(400).json({ message: `Nevalidno polje: ${key}` });
+      }
+    }
+
+    if (updateData.locationCity !== undefined) {
+      if (typeof updateData.locationCity !== 'string' || updateData.locationCity.length > 100) {
+        return res.status(400).json({ message: 'Nevalidan grad' });
+      }
       finalUpdatePayload.locationCity = updateData.locationCity;
     }
 
     // Klijent šalje { latitude, longitude, ... } (expo-location), a šema traži
     // GeoJSON Point { type: "Point", coordinates: [lon, lat] }.
-    // Bez ovog pretvaranja Mongoose odbaci latitude/longitude i ostane [0, 0].
     if (finalUpdatePayload.location) {
       const loc = finalUpdatePayload.location;
       const lat = Number(loc.latitude);
@@ -345,8 +468,8 @@ exports.updateProfile = async (req, res) => {
         finalUpdatePayload.location = { type: "Point", coordinates: [lon, lat] };
 
         // Grad iz location objekta, ako nije poslat na vrhu zahteva
-        if (!finalUpdatePayload.locationCity && loc.locationCity) {
-          finalUpdatePayload.locationCity = loc.locationCity;
+        if (!finalUpdatePayload.locationCity && typeof loc.locationCity === 'string') {
+          finalUpdatePayload.locationCity = loc.locationCity.slice(0, 100);
         }
       } else if (
         Array.isArray(loc.coordinates) &&
@@ -363,7 +486,8 @@ exports.updateProfile = async (req, res) => {
         delete finalUpdatePayload.location;
       }
     }
-        // Moderacija slobodnog teksta (bio, jobTitle). Proverava se samo ono što
+
+    // Moderacija slobodnog teksta (bio, jobTitle). Proverava se samo ono što
     // se zaista promenilo, da stari tekst ne blokira nepovezano čuvanje (npr. lokacije).
     const textFields = ['bio', 'jobTitle'].filter(
       (k) => typeof finalUpdatePayload[k] === 'string' && finalUpdatePayload[k].trim()
@@ -392,13 +516,9 @@ exports.updateProfile = async (req, res) => {
         }
       }
     }
-    console.log('[UPDATE PROFILE] finalUpdatePayload:', JSON.stringify(finalUpdatePayload, null, 2));
 
     if (Object.keys(finalUpdatePayload).length === 0) {
-      console.log('[UPDATE PROFILE] Nema validnih polja za update, vraćam trenutnog korisnika bez izmena.');
-      const user = await User.findById(userId)
-        .select('-password')
-        .lean();
+      const user = await User.findById(userId).select('-password').lean();
       return res.status(200).json(user);
     }
 
@@ -411,24 +531,13 @@ exports.updateProfile = async (req, res) => {
       .lean();
 
     if (!updatedUser) {
-      console.warn(`[UPDATE PROFILE] Korisnik nije pronađen: ${userId}`);
       return res.status(404).json({ message: 'User not found.' });
-    }
-
-    console.log('[UPDATE PROFILE] Uspešno ažuriran korisnik:', updatedUser._id);
-    if (finalUpdatePayload.location) {
-      console.log('[UPDATE PROFILE] Nova lokacija:', JSON.stringify(updatedUser.location));
-    }
-    if (finalUpdatePayload.notifications) {
-      console.log('[UPDATE PROFILE] Nova notifications podešavanja:', JSON.stringify(updatedUser.notifications, null, 2));
     }
 
     return res.status(200).json(updatedUser);
   } catch (error) {
     console.error('[Controller] UPDATE PROFILE - Error:', error);
-    return res
-      .status(500)
-      .json({ message: 'Server error', error: error.message });
+    return res.status(500).json({ message: 'Server error' });
   }
 };
 
@@ -436,12 +545,19 @@ exports.updateProfile = async (req, res) => {
 exports.deleteProfilePicture = async (req, res) => {
   try {
     const { imageUrl } = req.body;
-    const user = await User.findById(req.user.id);
+    if (typeof imageUrl !== "string" || !imageUrl) {
+      return res.status(400).json({ message: "Nevalidna slika" });
+    }
+
+    const user = await User.findById(req.user.id).select("profilePictures").lean();
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    user.profilePictures = (user.profilePictures || []).filter(pic => pic !== imageUrl);
-    user.avatar = (user.profilePictures.length > 0) ? user.profilePictures[0] : null;
-    await user.save();
+    const pictures = (user.profilePictures || []).filter((pic) => pic !== imageUrl);
+
+    await User.updateOne(
+      { _id: req.user.id },
+      { $set: { profilePictures: pictures, avatar: pictures[0] || null } }
+    );
 
     res.status(200).json({ message: "Image deleted" });
   } catch (error) {
@@ -450,46 +566,43 @@ exports.deleteProfilePicture = async (req, res) => {
   }
 };
 
+// ================= REORDER PROFILE PICTURES =================
 exports.reorderProfilePictures = async (req, res) => {
   try {
     const { pictures } = req.body;
 
-    if (!Array.isArray(pictures)) {
-      return res
-        .status(400)
-        .json({ message: 'Nevalidan format slika' });
+    if (!Array.isArray(pictures) || pictures.some((p) => typeof p !== "string")) {
+      return res.status(400).json({ message: 'Nevalidan format slika' });
     }
 
-    const user = await User.findById(req.user.id);
-
+    const user = await User.findById(req.user.id).select("profilePictures").lean();
     if (!user) {
-      return res
-        .status(404)
-        .json({ message: 'Korisnik nije pronađen' });
+      return res.status(404).json({ message: 'Korisnik nije pronađen' });
     }
 
-    const cleanPictures = pictures.filter(
-      (p) => typeof p === 'string'
+    // Novi niz mora biti permutacija postojećih slika: nema novih URL-ova koji nisu prošli moderaciju
+    const current = [...(user.profilePictures || [])].sort();
+    const incoming = [...pictures].sort();
+    const samePictures =
+      current.length === incoming.length && current.every((p, i) => p === incoming[i]);
+
+    if (!samePictures) {
+      return res.status(400).json({ message: 'Nevalidan skup slika' });
+    }
+
+    await User.updateOne(
+      { _id: req.user.id },
+      { $set: { profilePictures: pictures, avatar: pictures[0] || null } }
     );
 
-    user.profilePictures = cleanPictures;
-    user.avatar = cleanPictures[0] || null;
-
-    await user.save();
-
-    return res.json({
-      success: true,
-      profilePictures: user.profilePictures,
-    });
+    return res.json({ success: true, profilePictures: pictures });
   } catch (error) {
     console.error('[REORDER PROFILE PICTURES ERROR]', error);
-    return res
-      .status(500)
-      .json({ message: 'Greška pri promeni redosleda slika' });
+    return res.status(500).json({ message: 'Greška pri promeni redosleda slika' });
   }
 };
 
-/// ================= GET POTENTIAL MATCHES =================
+// ================= GET POTENTIAL MATCHES =================
 exports.getPotentialMatches = async (req, res) => {
   try {
     const user = await User.findById(req.user.id).lean();
@@ -501,7 +614,6 @@ exports.getPotentialMatches = async (req, res) => {
     if (req.query.refresh === "true" && (user.dislikes || []).length > 0) {
       await User.updateOne({ _id: user._id }, { $set: { dislikes: [] } });
       user.dislikes = [];
-      console.log("[POTENTIAL MATCHES] Dislike lista obrisana (refresh)");
     }
 
     const { minAge, maxAge, gender } = req.query;
@@ -511,12 +623,7 @@ exports.getPotentialMatches = async (req, res) => {
     const minBirthDate = new Date(today.getFullYear() - max, today.getMonth(), today.getDate());
     const maxBirthDate = new Date(today.getFullYear() - min, today.getMonth(), today.getDate());
 
-    const blockedByMe = (user.blockedUsers || []).map((id) => id.toString());
-
-    const usersWhoBlockedMe = await User.find({ blockedUsers: user._id })
-      .select("_id")
-      .lean();
-    const blockedMe = usersWhoBlockedMe.map((u) => u._id.toString());
+    const blockedIds = await getBlockedEitherWayIds(user);
 
     // Već lajkovani (npr. iz Discover-a) i odbijeni ne smeju ponovo u swipe
     const likedByMe = await getLikedByMeIds(user._id);
@@ -526,8 +633,7 @@ exports.getPotentialMatches = async (req, res) => {
         $nin: [
           user._id,
           ...(user.matches || []),
-          ...blockedByMe,
-          ...blockedMe,
+          ...blockedIds,
           ...likedByMe,
           ...(user.dislikes || []),
         ],
@@ -535,118 +641,31 @@ exports.getPotentialMatches = async (req, res) => {
       birthDate: { $gte: minBirthDate, $lte: maxBirthDate },
     };
 
-    if (gender === 'male' || gender === 'female') {
+    if (gender === "male" || gender === "female") {
       filter.gender = gender;
     }
 
-    // ───────────── DEBUG: koliko ljudi preživi posle svakog filtera ─────────────
-    const base = { _id: { $ne: user._id } };
-    console.log("[DBG] query:", JSON.stringify(req.query));
-    console.log("[DBG] moje koordinate:", JSON.stringify(user.location?.coordinates));
-    console.log(
-      "[DBG] liste -> likedByMe:", likedByMe.length,
-      "| dislikes:", (user.dislikes || []).length,
-      "| matches:", (user.matches || []).length,
-      "| blockedByMe:", blockedByMe.length,
-      "| blockedMe:", blockedMe.length
-    );
-    console.log("[DBG] 1) svi drugi korisnici:", await User.countDocuments(base));
-    console.log(
-      "[DBG] 2) + birthDate:",
-      await User.countDocuments({ ...base, birthDate: filter.birthDate })
-    );
-    console.log(
-      "[DBG] 3) + $nin liste:",
-      await User.countDocuments({ _id: filter._id, birthDate: filter.birthDate })
-    );
-    console.log("[DBG] 4) + gender:", await User.countDocuments(filter));
-
-    // Dijagnostika lokacija: koliko preostalih profila ima validnu lokaciju
-    // i koliko ih je u radijusu.
-    const noGeo = { _id: filter._id, birthDate: filter.birthDate };
-    const myCoords = user.location?.coordinates;
-    console.log(
-      "[DBG] 4b) sa validnom lokacijom:",
-      await User.countDocuments({
-        ...noGeo,
-        "location.coordinates.0": { $exists: true },
-        "location.coordinates": { $ne: [0, 0] },
-      })
-    );
-    if (myCoords) {
-      console.log(
-        "[DBG] 4c) u radijusu:",
-        await User.countDocuments({
-          ...noGeo,
-          location: {
-            $geoWithin: {
-              $centerSphere: [myCoords, (Number(req.query.maxDistance) || 200) / 6378.1],
-            },
-          },
-        })
-      );
-    }
-    // ───────────────────────────────────────────────────────────────────────────
-
-    // Geo filter: lat/lon iz query-ja, a ako ih klijent ne pošalje,
-    // koristi se sačuvana lokacija korisnika. Profili bez lokacije ostaju vidljivi.
-    // Na maksimumu slidera (UNLIMITED_KM) geo filter se ne primenjuje.
-    const geoFilter = buildGeoFilter(user, req.query);
-    if (applyGeoFilter(filter, geoFilter)) {
-      console.log("[DBG] 5) geo filter uključen (sa profilima bez lokacije):", JSON.stringify(filter.$or));
-    } else {
-      console.log("[DBG] 5) geo filter NIJE uključen (nema maxDistance, koordinata ili je na maksimumu)");
-    }
-
-    console.log("[DBG] finalni filter:", JSON.stringify(filter));
+    // Geo filter: lat/lon iz query-ja, a ako ih klijent ne pošalje, sačuvana lokacija.
+    // Profili bez lokacije ostaju vidljivi. Na maksimumu slidera nema geo filtera.
+    applyGeoFilter(filter, buildGeoFilter(user, req.query));
 
     let potentialMatches = await User.find(filter)
-      .select(`
-        fullName
-        profilePictures
-        birthDate
-        avatar
-        bio
-        relationshipType
-        interests
-        height
-        languages
-        horoscope
-        familyPlans
-        communicationStyle
-        loveStyle
-        pets
-        drinks
-        smokes
-        workout
-        diet
-        jobTitle
-        education
-        location
-        locationCity
-        showLocation
-        gender
-        sexualOrientation
-      `)
+      .select(PUBLIC_PROFILE_FIELDS)
+      .limit(MAX_POTENTIAL_MATCHES)
       .lean();
 
-    potentialMatches = potentialMatches.map(u => {
-      if (u.location && u.locationCity) {
-        u.location.locationCity = u.locationCity;
-      }
-      return withDistance(u, user.location?.coordinates);
-    });
+    const myCoords = user.location?.coordinates;
+    potentialMatches = potentialMatches.map((u) => toPublicProfile(u, myCoords));
 
-    console.log('[POTENTIAL MATCHES] Broj nakon filtera:', potentialMatches.length);
     res.status(200).json({ users: potentialMatches });
   } catch (error) {
-    console.error('[MATCHES] Error:', error);
+    console.error("[MATCHES] Error:", error);
     res.status(500).json({ message: "Server error" });
   }
 };
 
 // ========================================================================
-
+// DISCOVER
 // ========================================================================
 
 const DISCOVER_BATCH_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -655,36 +674,9 @@ const DISCOVER_NEW_LIMIT = 2; // New to VibrA: najviše 2
 const DISCOVER_NEW_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // "novi" = zadnjih 7 dana
 const DISCOVER_CANDIDATE_POOL_SIZE = 60; // koliko kandidata povlačimo pre scoring-a
 
-// Polja koja vraćamo za svaki profil u Discover odgovoru.
 // `location` se povlači samo da bi server izračunao distanceKm; toDiscoverProfile
 // ga briše iz odgovora, pa koordinate drugih korisnika ne napuštaju server.
-const DISCOVER_SELECT_FIELDS = `
-  fullName
-  profilePictures
-  avatar
-  birthDate
-  bio
-  relationshipType
-  interests
-  height
-  languages
-  horoscope
-  familyPlans
-  communicationStyle
-  loveStyle
-  pets
-  drinks
-  smokes
-  workout
-  diet
-  jobTitle
-  education
-  location
-  locationCity
-  showLocation
-  gender
-  sexualOrientation
-`;
+const DISCOVER_SELECT_FIELDS = PUBLIC_PROFILE_FIELDS;
 
 // Broj zajedničkih interesovanja između trenutnog korisnika i kandidata.
 function countSharedInterests(userInterests = [], candidateInterests = []) {
@@ -703,8 +695,7 @@ function toDiscoverProfile(doc, liked = false, myCoords = null) {
   return out;
 }
 
-// Izgradi osnovni filter (isti obrazac kao getPotentialMatches) —
-// isključi sebe/matches/blocked/već lajkovane/odbijene, age/gender/geo iz user.filters.
+// Osnovni filter (isti obrazac kao getPotentialMatches).
 async function buildDiscoverBaseFilter(user, query) {
   const ageRange = user.filters?.ageRange || [18, 99];
   const min = Number(query.minAge) || ageRange[0] || 18;
@@ -714,13 +705,11 @@ async function buildDiscoverBaseFilter(user, query) {
   const minBirthDate = new Date(today.getFullYear() - max, today.getMonth(), today.getDate());
   const maxBirthDate = new Date(today.getFullYear() - min, today.getMonth(), today.getDate());
 
-  const blockedByMe = (user.blockedUsers || []).map((id) => id.toString());
-  const usersWhoBlockedMe = await User.find({ blockedUsers: user._id }).select("_id").lean();
-  const blockedMe = usersWhoBlockedMe.map((u) => u._id.toString());
+  const blockedIds = await getBlockedEitherWayIds(user);
 
   const filter = {
     _id: {
-      $nin: [user._id, ...(user.matches || []), ...blockedByMe, ...blockedMe],
+      $nin: [user._id, ...(user.matches || []), ...blockedIds],
     },
     birthDate: { $gte: minBirthDate, $lte: maxBirthDate },
   };
@@ -734,8 +723,6 @@ async function buildDiscoverBaseFilter(user, query) {
     filter.gender = genderFilter;
   }
 
-  // Lokacija: koristi query lat/lon ako je prosleđena, inače fallback na
-  // korisnikovu sačuvanu lokaciju (ako postoji i nije [0, 0]).
   const hasQueryCoords = query.latitude && query.longitude;
   const hasUserCoords =
     user.location?.coordinates &&
@@ -747,7 +734,6 @@ async function buildDiscoverBaseFilter(user, query) {
     const distanceKm = Number(query.maxDistance) || user.filters?.distance || 50;
 
     // Na maksimumu slidera (UNLIMITED_KM) nema geo ograničenja.
-    // Inače: profili u radijusu + profili bez poznate lokacije ($near bi njih izbacio).
     if (Number.isFinite(lat) && Number.isFinite(lon) && distanceKm < UNLIMITED_KM) {
       applyGeoFilter(filter, {
         $near: {
@@ -788,8 +774,6 @@ exports.getDiscoverFeed = async (req, res) => {
     let generatedAt = user.discoverBatchGeneratedAt;
 
     if (!batchIsFresh) {
-      console.log(`[DISCOVER] Generišem nov batch za korisnika ${user._id}`);
-
       const filter = await buildDiscoverBaseFilter(user, req.query);
 
       const candidates = await User.find(filter)
@@ -797,16 +781,13 @@ exports.getDiscoverFeed = async (req, res) => {
         .limit(DISCOVER_CANDIDATE_POOL_SIZE)
         .lean();
 
-      // $geoWithin (u applyGeoFilter) ne sortira po udaljenosti, pa sortiramo ručno:
+      // $geoWithin ne sortira po udaljenosti, pa sortiramo ručno:
       // najbliži prvi, a profili bez lokacije (distanca null) na kraj.
-      // Ovaj redosled se koristi za "Same dating goals" sekciju.
       candidates.sort((a, b) => {
         const da = distanceBetween(myCoords, a.location);
         const db = distanceBetween(myCoords, b.location);
         return (da ?? Infinity) - (db ?? Infinity);
       });
-
-      console.log(`[DISCOVER] Pronađeno ${candidates.length} kandidata u pool-u`);
 
       // ── Recommended: scoring po zajedničkim interesovanjima + relationshipType ──
       const scored = candidates.map((candidate) => {
@@ -816,13 +797,12 @@ exports.getDiscoverFeed = async (req, res) => {
         return { candidate, score: sharedInterests + relationshipBonus };
       });
 
-      scored.sort((a, b) => b.score - a.score); // stabilno sortiranje u Node.js
+      scored.sort((a, b) => b.score - a.score);
 
       const recommended = scored.slice(0, DISCOVER_SECTION_LIMIT).map((s) => s.candidate);
       recommendedIds = recommended.map((c) => c._id);
 
-      // ── Same dating goals: isti cilj, distance-sortiran redosled,
-      // bez onih koji su već u "Recommended" sekciji ──
+      // ── Same dating goals: isti cilj, bez onih iz "Recommended" ──
       const recommendedSet = new Set(recommendedIds.map((id) => id.toString()));
       const sameGoals = user.relationshipType
         ? candidates
@@ -849,7 +829,6 @@ exports.getDiscoverFeed = async (req, res) => {
 
       generatedAt = new Date(now);
 
-      // updateOne umesto user.save(): ne pravi VersionError sa drugim upisima
       await User.updateOne(
         { _id: user._id },
         {
@@ -871,11 +850,7 @@ exports.getDiscoverFeed = async (req, res) => {
       });
     }
 
-    // ── Batch je svež — re-hydrate iz baze po sačuvanim ID-jevima ──
-    console.log(`[DISCOVER] Koristim postojeći batch za korisnika ${user._id}`);
-
-    // Osobe iz batch-a koje su u međuvremenu postale match, odbijene ili blokirane
-    // (u bilo kom smeru) ne prikazuj
+    // ── Batch je svež: re-hydrate iz baze po sačuvanim ID-jevima ──
     const usersWhoBlockedMe = await User.find({ blockedUsers: user._id })
       .select("_id")
       .lean();
@@ -901,8 +876,7 @@ exports.getDiscoverFeed = async (req, res) => {
 
     const likedSet = new Set(likedIds.map((id) => id.toString()));
 
-    // Zadrži originalan redosled iz sačuvanih ID-jeva (Mongo $in ne garantuje redosled)
-    // i označi koje sam već lajkovao.
+    // Zadrži originalan redosled iz sačuvanih ID-jeva i označi koje sam već lajkovao.
     const orderBy = (docs, ids) => {
       const map = new Map(docs.map((d) => [d._id.toString(), d]));
       return ids
@@ -923,6 +897,7 @@ exports.getDiscoverFeed = async (req, res) => {
     res.status(500).json({ message: "Server error" });
   }
 };
+
 // ================= SWIPE ACTION =================
 exports.swipeAction = async (req, res) => {
   // Da li je Super Like već potrošen u ovom zahtevu (za povraćaj ako nešto pukne)
@@ -932,7 +907,7 @@ exports.swipeAction = async (req, res) => {
     const { targetUserId, action } = req.body;
 
     // Validacija ulaza (nevalidan id bi inače završio kao 500 CastError)
-    if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+    if (!isValidId(targetUserId)) {
       return res.status(400).json({ message: "Nevalidan korisnik" });
     }
     if (!["like", "superlike", "dislike"].includes(action)) {
@@ -958,114 +933,121 @@ exports.swipeAction = async (req, res) => {
       return res.status(403).json({ code: "BLOCKED" });
     }
 
-    console.log("➡️ SWIPE ACTION", {
-      from: user._id.toString(),
-      to: targetUser._id.toString(),
-      action,
-    });
+    // ================= ACTION: DISLIKE =================
+    if (action === "dislike") {
+      // Jedan atomski upis umesto user.save(): paralelni swipe-ovi ne prave VersionError.
+      // Dislike briše dolazni lajk, pa pamtimo da li ga je ta osoba imala (za Rewind).
+      await User.updateOne(
+        { _id: user._id },
+        {
+          $addToSet: { dislikes: targetUser._id },
+          $pull: { likes: targetUser._id, superLikedBy: targetUser._id },
+          $set: {
+            lastSwipe: {
+              targetUserId: targetUser._id,
+              action: "dislike",
+              wasLikedByTarget: (user.likes || []).some((id) => id.equals(targetUser._id)),
+              wasSuperLikedByTarget: (user.superLikedBy || []).some((id) =>
+                id.equals(targetUser._id)
+              ),
+              at: new Date(),
+            },
+          },
+        }
+      );
 
-    const isSuperLike = action === "superlike";
+      return res.json({ success: true, message: "Dislike sačuvan" });
+    }
 
     // ================= ACTION: LIKE / SUPERLIKE =================
-    if (action === "like" || isSuperLike) {
-      console.log(
-        `${isSuperLike ? "⭐ SUPER LIKE" : "❤️ LIKE"}: ${user._id} lajkuje ${targetUser._id}`
+    const isSuperLike = action === "superlike";
+
+    // Već su match: nema novih upisa ni notifikacija, samo vrati postojeći razgovor
+    if ((user.matches || []).some((id) => id.equals(targetUser._id))) {
+      const existing = await Conversation.findOne({
+        "participants.user": { $all: [user._id, targetUser._id] },
+      })
+        .select("_id")
+        .lean();
+
+      return res.json({
+        match: true,
+        alreadyMatched: true,
+        conversationId: existing ? existing._id.toString() : null,
+        matchedUser: {
+          _id: targetUser._id,
+          fullName: targetUser.fullName,
+          avatar: targetUser.avatar,
+        },
+      });
+    }
+
+    // Već lajkovano (običan like): idempotentno, bez novog push-a i socket događaja
+    const alreadyLiked = (targetUser.likes || []).some((id) => id.equals(user._id));
+    if (alreadyLiked && !isSuperLike) {
+      return res.json({ match: false, alreadyLiked: true, message: "Like sačuvan" });
+    }
+
+    let superLikeInfo = null;
+
+    if (isSuperLike) {
+      // Već poslat Super Like istoj osobi: ne troši drugi
+      const alreadySuper = (targetUser.superLikedBy || []).some(
+        (id) => id.toString() === user._id.toString()
       );
+      if (alreadySuper) {
+        return res.status(409).json({ code: "ALREADY_SUPER_LIKED" });
+      }
 
-      // Već su match: nema novih upisa ni notifikacija, samo vrati postojeći razgovor.
-      // (Bez ovoga, ponovni lajk posle match-a vrati lajk u target.likes i opet šalje push.)
-      if ((user.matches || []).some((id) => id.equals(targetUser._id))) {
-        const existing = await Conversation.findOne({
-          "participants.user": { $all: [user._id, targetUser._id] },
-        })
-          .select("_id")
-          .lean();
-
-        return res.json({
-          match: true,
-          alreadyMatched: true,
-          conversationId: existing ? existing._id.toString() : null,
-          matchedUser: {
-            _id: targetUser._id,
-            fullName: targetUser.fullName,
-            avatar: targetUser.avatar,
-          },
+      // Server proverava Premium i nedeljni limit (ne veruje se aplikaciji)
+      superLikeInfo = await consumeSuperLike(user._id);
+      if (!superLikeInfo.ok) {
+        return res.status(403).json({
+          code: superLikeInfo.reason, // NOT_PREMIUM ili LIMIT_REACHED
+          resetsAt: superLikeInfo.resetsAt || null,
         });
       }
+      superLikeConsumed = true;
+    }
 
-      // Već lajkovano (običan like): idempotentno, bez novog push-a i socket događaja
-      const alreadyLiked = (targetUser.likes || []).some((id) => id.equals(user._id));
-      if (alreadyLiked && !isSuperLike) {
-        return res.json({ match: false, alreadyLiked: true, message: "Like sačuvan" });
+    // 1) Atomski upiši lajk kod druge strane
+    await User.updateOne(
+      { _id: targetUser._id },
+      {
+        $addToSet: {
+          likes: user._id,
+          ...(isSuperLike && { superLikedBy: user._id }),
+        },
       }
+    );
 
-      let superLikeInfo = null;
+    // 2) Tek SADA proveri da li je i druga strana lajkovala mene (sveži upit, ne stari dokument).
+    //    Ako dvoje lajkuju istovremeno, bar jedan zahtev vidi lajk drugog i napravi match.
+    const isMutualLike = !!(await User.exists({
+      _id: user._id,
+      likes: targetUser._id,
+    }));
 
+    // ================= CASE A: MATCH =================
+    if (isMutualLike) {
+      // Match je ionako tu, pa Super Like ne treba da se troši
       if (isSuperLike) {
-        if (user._id.equals(targetUser._id)) {
-          return res.status(400).json({ message: "Ne možeš poslati Super Like sebi." });
-        }
-
-        // Već poslat Super Like istoj osobi: ne troši drugi
-        const alreadySuper = (targetUser.superLikedBy || []).some(
-          (id) => id.toString() === user._id.toString()
-        );
-        if (alreadySuper) {
-          return res.status(409).json({ code: "ALREADY_SUPER_LIKED" });
-        }
-
-        // Server proverava Premium i nedeljni limit (ne veruje se aplikaciji)
-        superLikeInfo = await consumeSuperLike(user._id);
-        if (!superLikeInfo.ok) {
-          return res.status(403).json({
-            code: superLikeInfo.reason, // NOT_PREMIUM ili LIMIT_REACHED
-            resetsAt: superLikeInfo.resetsAt || null,
-          });
-        }
-        superLikeConsumed = true;
+        await refundSuperLike(user._id);
+        superLikeConsumed = false;
       }
 
-      const isMutualLike = user.likes.some(
-        (id) => id.toString() === targetUser._id.toString()
-      );
+      const won = await finalizeMatch(user._id, targetUser._id);
 
-      console.log("🔍 MUTUAL LIKE PROVERA:", isMutualLike);
+      let conversationId = null;
+      try {
+        const conversation = await getOrCreateConversation(user._id, targetUser._id);
+        conversationId = conversation._id.toString();
+      } catch (e) {
+        console.error("❌ conversation error:", e);
+      }
 
-      // ================= CASE A: MATCH =================
-      if (isMutualLike) {
-        console.log("🔥 MATCH OCCURRED - Obostrani lajk detektovan");
-
-        // Match je ionako tu, pa Super Like ne treba da se troši
-        if (isSuperLike) {
-          await refundSuperLike(user._id);
-          superLikeConsumed = false;
-        }
-
-        user.matches.addToSet(targetUser._id);
-        targetUser.matches.addToSet(user._id);
-
-        user.likes.pull(targetUser._id);
-        targetUser.likes.pull(user._id);
-
-        // Očisti Super Like oznake između ova dva korisnika
-        user.superLikedBy?.pull(targetUser._id);
-        targetUser.superLikedBy?.pull(user._id);
-
-        let conversationId = null;
-        try {
-          const conversation = await getOrCreateConversation(user._id, targetUser._id);
-          conversationId = conversation._id.toString();
-        } catch (e) {
-          console.error("❌ conversation error:", e);
-        }
-
-        // Match se ne može poništiti (Rewind), pa obriši zapis o poslednjem swipe-u
-        user.set("lastSwipe", undefined);
-
-        await user.save();
-        await targetUser.save();
-
-        // Socket i push su "best effort": greška ovde ne sme da vrati 500 posle upisanog match-a
+      // Samo pobednik šalje socket i push (nema duplih notifikacija pri istovremenom lajku)
+      if (won) {
         await safely("match socket", async () => {
           const targetSockets = global.onlineUsers?.get(targetUser._id.toString());
           if (targetSockets) {
@@ -1081,117 +1063,75 @@ exports.swipeAction = async (req, res) => {
         });
 
         if (targetUser.fcmToken) {
-          console.log("📲 SENDING MATCH NOTIFICATION TO:", targetUser.fullName);
-
           await safely("match push", () =>
             sendMatchNotification(targetUser, user, conversationId)
           );
         }
+      }
 
-        return res.json({
-          match: true,
-          conversationId,
-          matchedUser: {
-            _id: targetUser._id,
-            fullName: targetUser.fullName,
-            avatar: targetUser.avatar,
+      return res.json({
+        match: true,
+        conversationId,
+        matchedUser: {
+          _id: targetUser._id,
+          fullName: targetUser.fullName,
+          avatar: targetUser.avatar,
+        },
+      });
+    }
+
+    // ================= CASE B: SAMO LIKE =================
+    // Zapamti poslednji swipe radi Rewind-a (poništavanja)
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          lastSwipe: {
+            targetUserId: targetUser._id,
+            action: isSuperLike ? "superlike" : "like",
+            wasLikedByTarget: false,
+            wasSuperLikedByTarget: false,
+            at: new Date(),
           },
+        },
+      }
+    );
+
+    // 🔔 SOCKET: Javi drugoj osobi da je dobila lajk
+    await safely("like socket", async () => {
+      const targetSockets = global.onlineUsers?.get(targetUser._id.toString());
+      if (targetSockets) {
+        const likePayload = {
+          fromUserId: user._id,
+          fullName: user.fullName,
+          avatar: user.avatar,
+          birthDate: user.birthDate,
+        };
+
+        targetSockets.forEach((sid) => {
+          global.io.to(sid).emit("likeReceived", likePayload);
+          if (isSuperLike) {
+            global.io.to(sid).emit("superLikeReceived", likePayload);
+          }
         });
       }
+    });
 
-      // ================= CASE B: SAMO LIKE =================
-      console.log("👍 Nema matcha - dodajem lajk u targetUser.likes");
-
-      targetUser.likes.addToSet(user._id);
-      if (isSuperLike) {
-        targetUser.superLikedBy.addToSet(user._id);
-      }
-      await targetUser.save();
-
-      // Zapamti poslednji swipe radi Rewind-a (poništavanja)
-      await User.updateOne(
-        { _id: user._id },
-        {
-          $set: {
-            lastSwipe: {
-              targetUserId: targetUser._id,
-              action: isSuperLike ? "superlike" : "like",
-              wasLikedByTarget: false,
-              wasSuperLikedByTarget: false,
-              at: new Date(),
-            },
-          },
-        }
-      );
-
-      // 🔔 SOCKET: Javi drugoj osobi da je dobila lajk
-      await safely("like socket", async () => {
-        const targetSockets = global.onlineUsers?.get(targetUser._id.toString());
-        if (targetSockets) {
-          const likePayload = {
-            fromUserId: user._id,
-            fullName: user.fullName,
-            avatar: user.avatar,
-            birthDate: user.birthDate,
-          };
-
-          targetSockets.forEach((sid) => {
-            // likeReceived ostaje za sve (da se lista lajkova osveži kao i do sada)
-            global.io.to(sid).emit("likeReceived", likePayload);
-
-            // Dodatni događaj samo za Super Like (globalna kartica u aplikaciji)
-            if (isSuperLike) {
-              global.io.to(sid).emit("superLikeReceived", likePayload);
-            }
-          });
-        }
-      });
-
-      // 🔔 PUSH NOTIFICATION
-      if (targetUser.fcmToken) {
-        console.log("📲 SENDING LIKE NOTIFICATION TO:", targetUser.fullName);
-        await safely("like push", () => sendLikeNotification(targetUser, user));
-      }
-
-      return res.json({
-        match: false,
-        message: isSuperLike ? "Super Like sačuvan" : "Like sačuvan",
-        ...(isSuperLike && {
-          superLike: {
-            remaining: superLikeInfo.remaining,
-            resetsAt: superLikeInfo.resetsAt,
-          },
-        }),
-      });
+    // 🔔 PUSH NOTIFICATION
+    if (targetUser.fcmToken) {
+      await safely("like push", () => sendLikeNotification(targetUser, user));
     }
 
-    // ================= ACTION: DISLIKE =================
-    if (action === "dislike") {
-      console.log("👎 DISLIKE");
-
-      // Zapamti poslednji swipe radi Rewind-a. Dislike briše dolazni lajk
-      // (user.likes.pull ispod), pa pamtimo da li ga je ta osoba imala.
-      user.lastSwipe = {
-        targetUserId: targetUser._id,
-        action: "dislike",
-        wasLikedByTarget: (user.likes || []).some((id) => id.equals(targetUser._id)),
-        wasSuperLikedByTarget: (user.superLikedBy || []).some((id) => id.equals(targetUser._id)),
-        at: new Date(),
-      };
-
-      user.dislikes.addToSet(targetUser._id);
-      user.likes.pull(targetUser._id);
-      user.superLikedBy?.pull(targetUser._id);
-      await user.save();
-
-      return res.json({
-        success: true,
-        message: "Dislike sačuvan",
-      });
-    }
-
-    return res.status(400).json({ message: "Nepoznata akcija" });
-
+    return res.json({
+      match: false,
+      message: isSuperLike ? "Super Like sačuvan" : "Like sačuvan",
+      ...(isSuperLike && {
+        superLike: {
+          remaining: superLikeInfo.remaining,
+          resetsAt: superLikeInfo.resetsAt,
+        },
+      }),
+    });
   } catch (error) {
     console.error("[swipeAction] Kritična greška:", error.message);
 
@@ -1230,16 +1170,22 @@ exports.undoSwipe = async (req, res) => {
 
     // Ako su u međuvremenu postali match, poništavanje nije moguće
     if ((user.matches || []).some((id) => id.equals(targetId))) {
-      user.set("lastSwipe", undefined);
-      await user.save();
+      await User.updateOne({ _id: user._id }, { $unset: { lastSwipe: "" } });
       return res.status(409).json({ code: "ALREADY_MATCHED" });
     }
 
     if (last.action === "dislike") {
       // Vrati karticu: skini dislike i vrati dolazni lajk ako ga je ta osoba imala
-      user.dislikes.pull(targetId);
-      if (last.wasLikedByTarget) user.likes.addToSet(targetId);
-      if (last.wasSuperLikedByTarget) user.superLikedBy.addToSet(targetId);
+      const update = {
+        $pull: { dislikes: targetId },
+        $unset: { lastSwipe: "" },
+      };
+      const toAdd = {};
+      if (last.wasLikedByTarget) toAdd.likes = targetId;
+      if (last.wasSuperLikedByTarget) toAdd.superLikedBy = targetId;
+      if (Object.keys(toAdd).length > 0) update.$addToSet = toAdd;
+
+      await User.updateOne({ _id: user._id }, update);
     } else {
       // like / superlike: povuci lajk sa druge strane
       await User.updateOne(
@@ -1253,16 +1199,17 @@ exports.undoSwipe = async (req, res) => {
       }
 
       // Javi drugoj strani da je lajk povučen (osveži listu / ukloni karticu)
-      const targetSockets = global.onlineUsers?.get(targetId.toString());
-      if (targetSockets) {
-        targetSockets.forEach((sid) => {
-          global.io.to(sid).emit("likeRetracted", { fromUserId: user._id });
-        });
-      }
-    }
+      await safely("retract socket", async () => {
+        const targetSockets = global.onlineUsers?.get(targetId.toString());
+        if (targetSockets) {
+          targetSockets.forEach((sid) => {
+            global.io.to(sid).emit("likeRetracted", { fromUserId: user._id });
+          });
+        }
+      });
 
-    user.set("lastSwipe", undefined);
-    await user.save();
+      await User.updateOne({ _id: user._id }, { $unset: { lastSwipe: "" } });
+    }
 
     return res.json({ success: true, action: last.action });
   } catch (error) {
@@ -1276,7 +1223,6 @@ exports.getMatchesAndConversations = async (req, res) => {
   try {
     const currentUser = await User.findById(req.user.id).lean();
     if (!currentUser) {
-      console.error("[GET MATCHES & CONVERSATIONS] User not found:", req.user.id);
       return res.status(404).json({ message: "Korisnik nije pronađen" });
     }
 
@@ -1292,10 +1238,7 @@ exports.getMatchesAndConversations = async (req, res) => {
           .sort({ createdAt: -1 })
           .lean();
 
-        return {
-          ...conv,
-          _lastMessage: lastMessage || null,
-        };
+        return { ...conv, _lastMessage: lastMessage || null };
       })
     );
 
@@ -1342,7 +1285,7 @@ exports.getMatchesAndConversations = async (req, res) => {
         existingConversations.push({
           chatId: conv._id.toString(),
           user: chatUser,
-   lastMessage: {
+          lastMessage: {
             text:
               lastMsg.type === 'voice'
                 ? '🎤 Glasovna poruka'
@@ -1379,6 +1322,10 @@ exports.getMessages = async (req, res) => {
   try {
     const { chatId } = req.params;
     const userId = req.user.id;
+
+    if (!mongoose.Types.ObjectId.isValid(chatId)) {
+      return res.status(400).json({ message: "Nevalidan chatId." });
+    }
 
     const conversationExists = await Conversation.exists({ _id: chatId, "participants.user": userId });
     if (!conversationExists) return res.status(200).json([]);
@@ -1420,7 +1367,7 @@ exports.postMessage = async (req, res) => {
       if (!other) return res.status(400).json({ message: "Primalac nije pronađen u konverzaciji." });
       targetRecipientId = other.user.toString();
     } else if (recipientId) {
-      if (!mongoose.Types.ObjectId.isValid(recipientId)) {
+      if (!isValidId(recipientId)) {
         return res.status(400).json({ message: "Nevalidan primalac." });
       }
       targetRecipientId = String(recipientId);
@@ -1446,7 +1393,8 @@ exports.postMessage = async (req, res) => {
       if (!isMatch) return res.status(403).json({ code: "NOT_MATCHED" });
       conversation = await getOrCreateConversation(sender._id, receiver._id);
     }
-        try {
+
+    try {
       const { ok, reasons } = await moderateText(text);
       if (!ok) {
         console.warn(`[MODERATION] Poruka odbijena (user ${senderId}):`, reasons);
@@ -1504,6 +1452,10 @@ exports.markAsRead = async (req, res) => {
     const { chatId } = req.params;
     const userId = req.user.id;
 
+    if (!mongoose.Types.ObjectId.isValid(chatId)) {
+      return res.status(400).json({ message: "Nevalidan chatId." });
+    }
+
     const updatedConversation = await Conversation.findOneAndUpdate(
       { _id: chatId, "participants.user": userId },
       { $set: { "participants.$.is_new": false, "participants.$.has_unread_messages": false } },
@@ -1523,21 +1475,15 @@ exports.markAsRead = async (req, res) => {
 exports.getIncomingLikes = async (req, res) => {
   try {
     const currentUserId = req.user.id;
-    console.log('[INCOMING LIKES] Poziv za userId:', currentUserId);
 
     const user = await User.findById(currentUserId).lean();
     if (!user) {
-      console.log('[INCOMING LIKES] Korisnik nije pronađen:', currentUserId);
       return res.status(404).json({ message: 'User not found' });
     }
 
-    const incomingLikeIds = (user.likes || [])
-      .filter(id => id)
-      .map(id => id.toString());
-
-    const matchIds = (user.matches || [])
-      .filter(id => id)
-      .map(id => id.toString());
+    const incomingLikeIds = (user.likes || []).filter(id => id);
+    const matchIds = (user.matches || []).filter(id => id);
+    const blockedIds = await getBlockedEitherWayIds(user); // blokirani ne smeju u listu lajkova
 
     // Ko je poslao Super Like (za isticanje na listi lajkova)
     const superLikedSet = new Set(
@@ -1551,10 +1497,10 @@ exports.getIncomingLikes = async (req, res) => {
     const minBirthDate = new Date(today.getFullYear() - max, today.getMonth(), today.getDate());
     const maxBirthDate = new Date(today.getFullYear() - min, today.getMonth(), today.getDate());
 
-    let query = {
+    const query = {
       _id: {
         $in: incomingLikeIds,
-        $nin: [user._id.toString(), ...matchIds]
+        $nin: [user._id, ...matchIds, ...blockedIds],
       },
       birthDate: { $gte: minBirthDate, $lte: maxBirthDate },
     };
@@ -1564,55 +1510,23 @@ exports.getIncomingLikes = async (req, res) => {
 
     // Geo filter: isti fallback na sačuvanu lokaciju kao u getPotentialMatches
     applyGeoFilter(query, buildGeoFilter(user, req.query));
-    console.log('[INCOMING LIKES] Query:', JSON.stringify(query, null, 2));
 
     let users = await User.find(query)
-      .select(`
-        fullName
-        profilePictures
-        birthDate
-        avatar
-        bio
-        relationshipType
-        interests
-        height
-        languages
-        horoscope
-        familyPlans
-        communicationStyle
-        loveStyle
-        pets
-        drinks
-        smokes
-        workout
-        diet
-        jobTitle
-        education
-        location
-        locationCity
-        showLocation
-        gender
-        sexualOrientation
-      `)
+      .select(PUBLIC_PROFILE_FIELDS)
+      .limit(MAX_POTENTIAL_MATCHES)
       .lean();
 
-    users = users.map(u => {
-      if (u.location && u.locationCity) {
-        u.location.locationCity = u.locationCity;
-      }
+    users = users.map((u) => {
       u.superLiked = superLikedSet.has(u._id.toString());
-      withDistance(u, user.location?.coordinates);
-      return u;
+      return toPublicProfile(u, user.location?.coordinates);
     });
 
-    console.log('[INCOMING LIKES] Broj korisnika nakon filtera:', users.length);
     return res.json({ likes: users });
   } catch (err) {
     console.error('[INCOMING LIKES] Greška:', {
       message: err.message,
       stack: err.stack,
       userId: req.user.id,
-      query: req.query
     });
     return res.status(500).json({ message: "Server error" });
   }
@@ -1623,20 +1537,28 @@ exports.saveUserFilters = async (req, res) => {
   try {
     const userId = req.user.id;
     const { filters } = req.body;
-    if (!filters) return res.status(400).json({ message: 'Missing filters object' });
-    const user = await User.findById(userId);
-    if (!user) return res.status(404).json({ message: 'User not found' });
-    user.filters = filters;
+    if (!filters || typeof filters !== "object" || Array.isArray(filters)) {
+      return res.status(400).json({ message: 'Missing filters object' });
+    }
 
-    // Novi filteri → Discover se regeneriše pri sledećem otvaranju
-    user.discoverBatchGeneratedAt = null;
-    user.discoverRecommendedIds = [];
-    user.discoverSameGoalsIds = [];
-    user.discoverNewIds = [];
+    // Atomski upis; novi filteri → Discover se regeneriše pri sledećem otvaranju
+    const updated = await User.findByIdAndUpdate(
+      userId,
+      {
+        $set: {
+          filters,
+          discoverBatchGeneratedAt: null,
+          discoverRecommendedIds: [],
+          discoverSameGoalsIds: [],
+          discoverNewIds: [],
+        },
+      },
+      { new: true, runValidators: true }
+    ).select("filters");
 
-    await user.save();
-    console.log('[FILTERS] Sačuvani filteri za korisnika', userId, filters);
-    res.json({ success: true, filters: user.filters });
+    if (!updated) return res.status(404).json({ message: 'User not found' });
+
+    res.json({ success: true, filters: updated.filters });
   } catch (err) {
     console.error('[FILTERS] Greška pri čuvanju filtera:', err);
     res.status(500).json({ message: 'Server error' });
@@ -1661,6 +1583,10 @@ exports.unmatchUser = async (req, res) => {
   const { chatId } = req.params;
 
   try {
+    if (!mongoose.Types.ObjectId.isValid(chatId)) {
+      return res.status(400).json({ message: "Nevalidan razgovor." });
+    }
+
     const conversation = await Conversation.findOne({
       _id: chatId,
       "participants.user": currentUserId,
@@ -1671,44 +1597,32 @@ exports.unmatchUser = async (req, res) => {
     }
 
     const otherParticipant = conversation.participants.find(
-      p => p.user && !p.user.equals(currentUserId)
+      (p) => p.user && !p.user.equals(currentUserId)
     );
-
-    const otherUserId = otherParticipant.user;
+    const otherUserId = otherParticipant?.user || null;
 
     await Message.deleteMany({ conversationId: conversation._id });
     await Conversation.findByIdAndDelete(conversation._id);
 
-    await User.updateOne(
-      { _id: currentUserId },
-      { $pull: { matches: otherUserId } }
-    );
+    if (otherUserId) {
+      await User.updateOne({ _id: currentUserId }, { $pull: { matches: otherUserId } });
+      await User.updateOne({ _id: otherUserId }, { $pull: { matches: currentUserId } });
 
-    await User.updateOne(
-      { _id: otherUserId },
-      { $pull: { matches: currentUserId } }
-    );
-
-    const targetSockets = global.onlineUsers.get(
-      otherUserId.toString()
-    );
-
-    if (targetSockets) {
-      targetSockets.forEach((sid) => {
-        global.io.to(sid).emit('conversationRemoved', {
-          conversationId: chatId,
-        });
+      // Socket je "best effort": greška ovde ne sme da vrati 500 posle obrisanih podataka
+      await safely("unmatch socket", async () => {
+        const targetSockets = global.onlineUsers?.get(otherUserId.toString());
+        if (targetSockets) {
+          targetSockets.forEach((sid) => {
+            global.io.to(sid).emit("conversationRemoved", { conversationId: chatId });
+          });
+        }
       });
     }
 
-    return res.status(200).json({
-      message: "Spoj i sve poruke su uspešno obrisani.",
-    });
+    return res.status(200).json({ message: "Spoj i sve poruke su uspešno obrisani." });
   } catch (error) {
     console.error("[Controller] UNMATCH ACTION - Error:", error);
-    return res.status(500).json({
-      message: "Greška servera prilikom prekida spoja",
-    });
+    return res.status(500).json({ message: "Greška servera prilikom prekida spoja" });
   }
 };
 
@@ -1730,7 +1644,6 @@ exports.createMatchAndNotify = async (userId1, userId2) => {
     }
 
     await Match.create({ user1: userId1, user2: userId2 });
-    console.log(`[Controller] Match uspešno kreiran u bazi.`);
 
     const [user1, user2] = await Promise.all([
       User.findById(userId1),
@@ -1764,9 +1677,7 @@ exports.createMatchAndNotify = async (userId1, userId2) => {
 
     results.forEach((result, index) => {
       const recipientId = pairs[index][0]._id;
-      if (result.status === 'fulfilled') {
-        console.log(`[Controller] Notifikacija uspešno poslata korisniku: ${recipientId}`);
-      } else {
+      if (result.status === 'rejected') {
         console.error(`[Controller] Slanje nije uspelo za ${recipientId}:`, result.reason);
       }
     });
@@ -1779,10 +1690,33 @@ exports.createMatchAndNotify = async (userId1, userId2) => {
 
 // ================= APPLY BLOCK (zajednička logika) =================
 // Koriste je blockUser i reportUser, da prijava ostavi isto stanje kao običan blok.
+// Vraća false ako ciljni korisnik ne postoji.
 async function applyBlock(currentUserId, targetUserId) {
-  await User.findByIdAndUpdate(currentUserId, {
-    $addToSet: { blockedUsers: targetUserId },
-  });
+  const targetExists = await User.exists({ _id: targetUserId });
+  if (!targetExists) return false;
+
+  // Blokiranje čisti i lajkove u oba smera, da blokirani ne ostane na listi lajkova
+  await User.updateOne(
+    { _id: currentUserId },
+    {
+      $addToSet: { blockedUsers: targetUserId },
+      $pull: {
+        matches: targetUserId,
+        likes: targetUserId,
+        superLikedBy: targetUserId,
+      },
+    }
+  );
+  await User.updateOne(
+    { _id: targetUserId },
+    {
+      $pull: {
+        matches: currentUserId,
+        likes: currentUserId,
+        superLikedBy: currentUserId,
+      },
+    }
+  );
 
   const conversation = await Conversation.findOne({
     "participants.user": { $all: [currentUserId, targetUserId] },
@@ -1793,23 +1727,18 @@ async function applyBlock(currentUserId, targetUserId) {
     await Conversation.findByIdAndDelete(conversation._id);
   }
 
-  await User.updateOne(
-    { _id: currentUserId },
-    { $pull: { matches: targetUserId } }
-  );
-  await User.updateOne(
-    { _id: targetUserId },
-    { $pull: { matches: currentUserId } }
-  );
-
-  const targetSockets = global.onlineUsers?.get(targetUserId.toString());
-  if (targetSockets && conversation) {
-    targetSockets.forEach((sid) => {
-      global.io.to(sid).emit('conversationRemoved', {
-        conversationId: conversation._id.toString(),
+  await safely("block socket", async () => {
+    const targetSockets = global.onlineUsers?.get(targetUserId.toString());
+    if (targetSockets && conversation) {
+      targetSockets.forEach((sid) => {
+        global.io.to(sid).emit('conversationRemoved', {
+          conversationId: conversation._id.toString(),
+        });
       });
-    });
-  }
+    }
+  });
+
+  return true;
 }
 
 // ================= BLOCK USER =================
@@ -1818,11 +1747,15 @@ exports.blockUser = async (req, res) => {
   const { userId: targetUserId } = req.params;
 
   try {
-    if (currentUserId === targetUserId) {
+    if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+      return res.status(400).json({ message: "Nevalidan korisnik." });
+    }
+    if (String(currentUserId) === String(targetUserId)) {
       return res.status(400).json({ message: "Ne možete blokirati sami sebe." });
     }
 
-    await applyBlock(currentUserId, targetUserId);
+    const ok = await applyBlock(currentUserId, targetUserId);
+    if (!ok) return res.status(404).json({ message: "Korisnik nije pronađen." });
 
     res.status(200).json({ success: true, message: "Korisnik je uspešno blokiran." });
   } catch (error) {
@@ -1836,6 +1769,10 @@ exports.unblockUser = async (req, res) => {
   try {
     const currentUserId = req.user.id;
     const { userId: targetUserId } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+      return res.status(400).json({ message: "Nevalidan korisnik." });
+    }
 
     await User.updateOne(
       { _id: currentUserId },
@@ -1878,8 +1815,11 @@ exports.reportUser = async (req, res) => {
     const reporterId = req.user.id;
     const { userId: reportedUserId } = req.params;
     const { reason } = req.body;
-    console.log("[REPORT] Zahtev stigao:", { reporterId, reportedUserId, reason });
-    if (reporterId === reportedUserId) {
+
+    if (!mongoose.Types.ObjectId.isValid(reportedUserId)) {
+      return res.status(400).json({ message: "Nevalidan korisnik." });
+    }
+    if (String(reporterId) === String(reportedUserId)) {
       return res.status(400).json({ message: "Ne možeš prijaviti sam sebe." });
     }
 
@@ -2002,3 +1942,10 @@ exports.deleteAccount = async (req, res) => {
     return res.status(500).json({ message: "Server error" });
   }
 };
+
+// ============================================================================
+// INDEKSI: dodaj u models/User.js
+//   userSchema.index({ likes: 1 });              // getLikedByMeIds
+//   userSchema.index({ blockedUsers: 1 });       // "ko je mene blokirao"
+//   userSchema.index({ location: "2dsphere" });  // ako već ne postoji
+// ============================================================================

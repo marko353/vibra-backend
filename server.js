@@ -27,6 +27,16 @@ const authRoutes = require("./routes/authRoutes");
 const userRoutes = require("./routes/userRoutes");
 const Conversation = require("./models/Conversation");
 const Message = require("./models/Message");
+// Verification
+const rawAuthMiddleware = require("./middleware/authMiddleware");
+const authMiddleware =
+  typeof rawAuthMiddleware === "function"
+    ? rawAuthMiddleware
+    : rawAuthMiddleware.protect ||
+      rawAuthMiddleware.authMiddleware ||
+      rawAuthMiddleware.verifyToken;
+const { createVerificationRouter } = require("./routes/verificationRoutes");
+const { ServiceError } = require("./services/verificationService");
 
 dotenv.config();
 
@@ -54,11 +64,55 @@ mongoose
   .then(() => console.log("✅ MongoDB Connected!"))
   .catch((err) => console.error("❌ MongoDB error:", err));
 
+// ================= ADMIN MIDDLEWARE (Verification) =================
+const requireAdmin = async (req, res, next) => {
+  try {
+    const uid = req.user?._id || req.user?.id || req.userId;
+    const adminUser = await User.findById(uid).select("isAdmin");
+    if (!adminUser?.isAdmin) {
+      return res.status(403).json({ error: "FORBIDDEN", message: "Admin only" });
+    }
+    return next();
+  } catch (err) {
+    return res.status(500).json({ error: "INTERNAL_ERROR", message: err.message });
+  }
+};
+
 // ================= ROUTES =================
 app.use("/api/auth", authRoutes);
 app.use("/api/user", userRoutes);
 app.use("/api/gifs", gifRoutes);
 app.use("/api/voice", voiceRoutes);
+app.use(
+  "/api/verification",
+  createVerificationRouter({
+    UserModel: User,
+    authMiddleware,
+    adminMiddleware: requireAdmin,
+    getIo: () => io,
+    resolvePrimaryPhotoId: (user) => user.profilePictures?.[0] || user.avatar || null,
+    fetchPhotoBuffer: async (photoUrl, user) => {
+      const allowedUrls = [
+        ...(Array.isArray(user.profilePictures) ? user.profilePictures : []),
+        ...(user.avatar ? [user.avatar] : []),
+      ];
+      const matchedUrl = allowedUrls.find((u) => String(u) === String(photoUrl));
+      if (!matchedUrl) {
+        throw new ServiceError(
+          422,
+          "invalid_profile_photo",
+          "Profile photo not found on user profile"
+        );
+      }
+
+      const resp = await fetch(matchedUrl);
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch profile photo (${resp.status})`);
+      }
+      return Buffer.from(await resp.arrayBuffer());
+    },
+  })
+);
 
 // ================= SOCKET AUTH =================
 io.use((socket, next) => {
@@ -183,6 +237,7 @@ setInterval(() => {
 io.on("connection", (socket) => {
   const userId = socket.userId;
   console.log(`🟢 Socket povezan: ${socket.id}, user ${userId}`);
+  socket.join(`user:${userId}`);
 
   // ================= ONLINE USERS =================
   // 🛡️ Zaštita od duplih socketa - disconnect stare konekcije

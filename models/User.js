@@ -131,6 +131,9 @@ UserSchema.index({ likes: 1 });             // getLikedByMeIds
 UserSchema.index({ blockedUsers: 1 });      // "ko je mene blokirao"
 UserSchema.index({ createdAt: -1 });        // "New to VibrA"
 
+const { applyVerificationFieldsToUserSchema } = require("./userVerificationFields");
+applyVerificationFieldsToUserSchema(UserSchema);
+
 const User = model("User", UserSchema);
 
 /**

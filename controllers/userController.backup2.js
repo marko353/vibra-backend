@@ -1227,8 +1227,11 @@ exports.getMatchesAndConversations = async (req, res) => {
 
     const blockedByMe = (currentUser.blockedUsers || []).map((id) => id.toString());
 
-    const conversations = await Conversation.find({ "participants.user": currentUser._id })
-      .populate({ path: 'participants.user', select: 'fullName avatar blockedUsers' })
+       const conversations = await Conversation.find({ "participants.user": currentUser._id })
+      .populate({
+        path: 'participants.user',
+        select: 'fullName avatar blockedUsers verification.isVerified',
+      })
       .lean();
 
     const conversationsWithLastMessage = await Promise.all(
@@ -1268,10 +1271,11 @@ exports.getMatchesAndConversations = async (req, res) => {
         continue;
       }
 
-      const chatUser = {
+           const chatUser = {
         _id: otherUser._id,
         fullName: otherUser.fullName,
         avatar: otherUser.avatar,
+        isVerified: Boolean(otherUser.verification?.isVerified),
       };
 
       const userStatus = conv.participants.find(

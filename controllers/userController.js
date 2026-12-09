@@ -10,6 +10,8 @@ const { consumeSuperLike, refundSuperLike, isPremiumActive } = require('../utils
 const { sendReportEmail } = require("../utils/sendReportEmail"); // prilagodi putanju ako je fajl drugde
 const mongoose = require('mongoose');
 
+const VerificationAttempt = require("../models/VerificationAttempt");
+const { handleProfilePhotoDeleted } = require("../services/verificationService");
 // Rewind (poništavanje poslednjeg swipe-a): true = samo Premium, false = svi korisnici
 const REWIND_REQUIRES_PREMIUM = true;
 
@@ -48,6 +50,7 @@ const PUBLIC_PROFILE_FIELDS = `
   showLocation
   gender
   sexualOrientation
+  verification.isVerified
 `;
 
 const {
@@ -549,23 +552,30 @@ exports.deleteProfilePicture = async (req, res) => {
       return res.status(400).json({ message: "Nevalidna slika" });
     }
 
-    const user = await User.findById(req.user.id).select("profilePictures").lean();
+    const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ message: "User not found" });
 
     const pictures = (user.profilePictures || []).filter((pic) => pic !== imageUrl);
+    user.profilePictures = pictures;
+    user.avatar = pictures[0] || null;
+    await user.save();
 
-    await User.updateOne(
-      { _id: req.user.id },
-      { $set: { profilePictures: pictures, avatar: pictures[0] || null } }
-    );
+    let verificationRevoked = false;
+    await safely("photo binding", async () => {
+      const result = await handleProfilePhotoDeleted({
+        user,
+        deletedPhotoId: imageUrl,
+        io: global.io,
+      });
+      verificationRevoked = result.revoked;
+    });
 
-    res.status(200).json({ message: "Image deleted" });
+    res.status(200).json({ message: "Image deleted", verificationRevoked });
   } catch (error) {
     console.error("[Controller] DELETE PROFILE PICTURE - Error:", error);
     res.status(500).json({ message: "Server error" });
   }
 };
-
 // ================= REORDER PROFILE PICTURES =================
 exports.reorderProfilePictures = async (req, res) => {
   try {
@@ -1228,8 +1238,11 @@ exports.getMatchesAndConversations = async (req, res) => {
 
     const blockedByMe = (currentUser.blockedUsers || []).map((id) => id.toString());
 
-    const conversations = await Conversation.find({ "participants.user": currentUser._id })
-      .populate({ path: 'participants.user', select: 'fullName avatar blockedUsers' })
+        const conversations = await Conversation.find({ "participants.user": currentUser._id })
+      .populate({
+        path: 'participants.user',
+        select: 'fullName avatar blockedUsers verification.isVerified',
+      })
       .lean();
 
     const conversationsWithLastMessage = await Promise.all(
@@ -1270,6 +1283,7 @@ exports.getMatchesAndConversations = async (req, res) => {
         _id: otherUser._id,
         fullName: otherUser.fullName,
         avatar: otherUser.avatar,
+        isVerified: Boolean(otherUser.verification?.isVerified),
       };
 
       const userStatus = conv.participants.find(
@@ -1933,6 +1947,8 @@ exports.deleteAccount = async (req, res) => {
     // 4) Stari Match zapisi
     await Match.deleteMany({ $or: [{ user1: userId }, { user2: userId }] });
 
+        // 4.5) Zapisi verifikacije profila
+    await VerificationAttempt.deleteMany({ userId });
     // 5) Korisnik na kraju
     await User.findByIdAndDelete(userId);
 

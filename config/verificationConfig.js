@@ -64,14 +64,14 @@ const verificationConfig = {
   maxUploadBytes: numEnv("VERIFICATION_MAX_UPLOAD_BYTES", 5 * 1024 * 1024),
 
   // @vladmandic/face-api Euclidean distance thresholds (lower = closer match)
-  faceMatchPassMaxDistance: numEnv("FACE_MATCH_PASS_MAX_DISTANCE", 0.48),
+  faceMatchPassMaxDistance: numEnv("FACE_MATCH_PASS_MAX_DISTANCE", 0.52),
   faceMatchReviewMaxDistance: numEnv("FACE_MATCH_REVIEW_MAX_DISTANCE", 0.6),
   frameConsistencyMaxDistance: numEnv("FRAME_CONSISTENCY_MAX_DISTANCE", 0.45),
 
   // Detection & liveness thresholds
   detectorType: process.env.FACE_DETECTOR || "tiny", // "tiny" (low RAM for Render 512MB) | "ssd"
-  minDetectionScore: numEnv("FACE_MIN_DETECTION_SCORE", 0.6),
-  minFaceBoxWidthPx: numEnv("FACE_MIN_BOX_WIDTH_PX", 60),
+  minDetectionScore: numEnv("FACE_MIN_DETECTION_SCORE", 0.4),
+  minFaceBoxWidthPx: numEnv("FACE_MIN_BOX_WIDTH_PX", 40),
   smileMinScore: numEnv("LIVENESS_SMILE_MIN_SCORE", 0.7),
   smileDeltaMin: numEnv("LIVENESS_SMILE_DELTA_MIN", 0.25),
   yawDeltaMin: numEnv("LIVENESS_YAW_DELTA_MIN", 0.12),

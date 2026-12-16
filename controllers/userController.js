@@ -505,10 +505,9 @@ exports.updateProfile = async (req, res) => {
 
       if (changedText) {
         try {
-          const { ok, reasons } = await moderateText(changedText);
-          if (!ok) {
-            console.warn(`[MODERATION] Tekst profila odbijen (user ${userId}):`, reasons);
-            return res.status(422).json(rejectionPayload('text', reasons));
+         const { ok, reasons, matches } = await moderateText(changedText);
+if (!ok) {
+  console.warn(`[MODERATION] Tekst profila odbijen (user ${userId}):`, reasons, matches);
           }
         } catch (err) {
           if (err instanceof ModerationUnavailableError) {

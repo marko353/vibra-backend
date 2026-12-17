@@ -9,7 +9,7 @@ const { sendMatchNotification, sendMessageNotification, sendLikeNotification } =
 const { consumeSuperLike, refundSuperLike, isPremiumActive } = require('../utils/superLikes');
 const { sendReportEmail } = require("../utils/sendReportEmail"); // prilagodi putanju ako je fajl drugde
 const mongoose = require('mongoose');
-
+const { revokeIfMainPhotoChanged } = require("../services/verificationService");
 const VerificationAttempt = require("../models/VerificationAttempt");
 const { handleProfilePhotoDeleted } = require("../services/verificationService");
 // Rewind (poništavanje poslednjeg swipe-a): true = samo Premium, false = svi korisnici
@@ -584,12 +584,12 @@ exports.reorderProfilePictures = async (req, res) => {
       return res.status(400).json({ message: 'Nevalidan format slika' });
     }
 
-    const user = await User.findById(req.user.id).select("profilePictures").lean();
+    const user = await User.findById(req.user.id);
     if (!user) {
       return res.status(404).json({ message: 'Korisnik nije pronađen' });
     }
 
-    // Novi niz mora biti permutacija postojećih slika: nema novih URL-ova koji nisu prošli moderaciju
+    // Novi niz mora biti permutacija postojećih slika
     const current = [...(user.profilePictures || [])].sort();
     const incoming = [...pictures].sort();
     const samePictures =
@@ -599,12 +599,17 @@ exports.reorderProfilePictures = async (req, res) => {
       return res.status(400).json({ message: 'Nevalidan skup slika' });
     }
 
-    await User.updateOne(
-      { _id: req.user.id },
-      { $set: { profilePictures: pictures, avatar: pictures[0] || null } }
-    );
+    user.profilePictures = pictures;
+    user.avatar = pictures[0] || null;
+    await user.save();
 
-    return res.json({ success: true, profilePictures: pictures });
+    let verificationRevoked = false;
+    await safely("photo binding", async () => {
+      const result = await revokeIfMainPhotoChanged({ user, io: global.io });
+      verificationRevoked = result.revoked;
+    });
+
+    return res.json({ success: true, profilePictures: pictures, verificationRevoked });
   } catch (error) {
     console.error('[REORDER PROFILE PICTURES ERROR]', error);
     return res.status(500).json({ message: 'Greška pri promeni redosleda slika' });

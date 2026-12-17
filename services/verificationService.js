@@ -46,6 +46,12 @@ function isWithin24h(date, now) {
   return now.getTime() - new Date(date).getTime() < 24 * 60 * 60 * 1000;
 }
 
+// Da li je data slika trenutno glavna (index 0) na profilu
+function isMainPhoto(user, photoId) {
+  const main = user?.profilePictures?.[0] || null;
+  return !!main && !!photoId && String(main) === String(photoId);
+}
+
 /**
  * Starts (or reuses) a verification attempt after checking consent, cooldown, and profile photo quality.
  */
@@ -128,6 +134,15 @@ async function startVerification({
   }
 
   const normalizedPhotoId = String(primaryPhotoId);
+
+  // Verifikacija se radi samo na trenutnoj glavnoj slici
+  if (!isMainPhoto(user, normalizedPhotoId)) {
+    throw new ServiceError(
+      422,
+      FAILURE_CODES.INVALID_PROFILE_PHOTO,
+      "Verification can only be started with your current main photo"
+    );
+  }
 
   // Reuse an active, unexpired attempt for the same profile photo
   if (verification.activeAttemptId) {
@@ -231,6 +246,18 @@ async function submitVerification({
     attempt.status = ATTEMPT_STATUS.EXPIRED;
     await attempt.save();
     throw new ServiceError(410, "ATTEMPT_EXPIRED", "Verification session expired");
+  }
+
+  // Glavna slika se promenila posle starta sesije: sesija više ne važi
+  if (!isMainPhoto(user, attempt.targetPhotoId)) {
+    attempt.status = ATTEMPT_STATUS.EXPIRED;
+    user.verification.activeAttemptId = null;
+    await Promise.all([attempt.save(), user.save()]);
+    throw new ServiceError(
+      409,
+      "MAIN_PHOTO_CHANGED",
+      "Your main photo changed. Please start verification again."
+    );
   }
 
   attempt.status = ATTEMPT_STATUS.PROCESSING;
@@ -428,45 +455,42 @@ async function withdrawConsent({
 }
 
 /**
- * Photo Binding hook: call this whenever a user deletes a profile photo.
- * Revokes badge if the photo bound to verification is removed.
+ * Photo Binding: poziva se posle SVAKE promene profilePictures (upload, delete, reorder).
+ * Ako glavna slika (index 0) nije ona sa kojom je urađena verifikacija,
+ * bedž pada i verifikacija kreće ispočetka.
  */
-async function handleProfilePhotoDeleted({
-  user,
-  deletedPhotoId,
-  io = null,
-  socketOptions = {},
-}) {
-  if (!user || !deletedPhotoId) return { revoked: false };
+async function revokeIfMainPhotoChanged({ user, io = null, socketOptions = {} }) {
+  const v = user?.verification;
+  if (!v || !v.isVerified) return { revoked: false };
 
-  const verifiedPhotoId = user.verification?.verifiedPhotoId;
-  if (
-    user.verification?.isVerified &&
-    verifiedPhotoId &&
-    String(verifiedPhotoId) === String(deletedPhotoId)
-  ) {
-    user.verification.isVerified = false;
-    user.verification.status = VERIFICATION_STATUS.REVERIFICATION_REQUIRED;
-    user.verification.verifiedPhotoId = null;
-    await user.save();
+  if (isMainPhoto(user, v.verifiedPhotoId)) return { revoked: false };
 
-    emitVerificationUpdate(
-      io,
-      user._id,
-      {
-        status: user.verification.status,
-        isVerified: false,
-        level: user.verification.level,
-        failureCode: null,
-        cooldownUntil: user.verification.cooldownUntil,
-      },
-      socketOptions
-    );
-    return { revoked: true };
-  }
+  v.isVerified = false;
+  v.status = VERIFICATION_STATUS.REVERIFICATION_REQUIRED;
+  v.level = "none";
+  v.verifiedAt = null;
+  v.verifiedPhotoId = null;
+  v.activeAttemptId = null;
+  await user.save();
 
-  return { revoked: false };
+  emitVerificationUpdate(
+    io,
+    user._id,
+    {
+      status: v.status,
+      isVerified: false,
+      level: v.level,
+      failureCode: null,
+      cooldownUntil: v.cooldownUntil,
+    },
+    socketOptions
+  );
+
+  return { revoked: true };
 }
+
+// Stari naziv ostaje da ništa ne pukne
+const handleProfilePhotoDeleted = (args) => revokeIfMainPhotoChanged(args);
 
 /**
  * Lists attempts awaiting manual review (for admin moderation dashboard).
@@ -517,7 +541,15 @@ async function adminReviewAttempt({
     challengeImageBase64: null,
   };
 
-  if (decision === "approve") {
+  if (decision === "approve" && !isMainPhoto(user, attempt.targetPhotoId)) {
+    // Korisnik je u međuvremenu promenio glavnu sliku: odobrenje više ne važi
+    attempt.status = ATTEMPT_STATUS.EXPIRED;
+    attempt.reviewNote = reason || "Main photo changed during review";
+    user.verification.status = VERIFICATION_STATUS.REVERIFICATION_REQUIRED;
+    user.verification.isVerified = false;
+    user.verification.verifiedPhotoId = null;
+    user.verification.activeAttemptId = null;
+  } else if (decision === "approve") {
     attempt.status = ATTEMPT_STATUS.PASSED;
     user.verification.status = VERIFICATION_STATUS.VERIFIED;
     user.verification.isVerified = true;
@@ -554,6 +586,7 @@ module.exports = {
   getVerificationStatus,
   updatePreferences,
   withdrawConsent,
+  revokeIfMainPhotoChanged,
   handleProfilePhotoDeleted,
   getManualReviewQueue,
   adminReviewAttempt,

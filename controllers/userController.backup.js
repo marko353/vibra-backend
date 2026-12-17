@@ -393,56 +393,28 @@ exports.updateProfile = async (req, res) => {
 exports.deleteProfilePicture = async (req, res) => {
   try {
     const { imageUrl } = req.body;
+    if (typeof imageUrl !== "string" || !imageUrl) {
+      return res.status(400).json({ message: "Nevalidna slika" });
+    }
+
     const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    user.profilePictures = (user.profilePictures || []).filter(pic => pic !== imageUrl);
-    user.avatar = (user.profilePictures.length > 0) ? user.profilePictures[0] : null;
+    const pictures = (user.profilePictures || []).filter((pic) => pic !== imageUrl);
+    user.profilePictures = pictures;
+    user.avatar = pictures[0] || null;
     await user.save();
 
-    res.status(200).json({ message: "Image deleted" });
+    let verificationRevoked = false;
+    await safely("photo binding", async () => {
+      const result = await revokeIfMainPhotoChanged({ user, io: global.io });
+      verificationRevoked = result.revoked;
+    });
+
+    res.status(200).json({ message: "Image deleted", verificationRevoked });
   } catch (error) {
     console.error("[Controller] DELETE PROFILE PICTURE - Error:", error);
     res.status(500).json({ message: "Server error" });
-  }
-};
-
-exports.reorderProfilePictures = async (req, res) => {
-  try {
-    const { pictures } = req.body;
-
-    if (!Array.isArray(pictures)) {
-      return res
-        .status(400)
-        .json({ message: 'Nevalidan format slika' });
-    }
-
-    const user = await User.findById(req.user.id);
-
-    if (!user) {
-      return res
-        .status(404)
-        .json({ message: 'Korisnik nije pronađen' });
-    }
-
-    const cleanPictures = pictures.filter(
-      (p) => typeof p === 'string'
-    );
-
-    user.profilePictures = cleanPictures;
-    user.avatar = cleanPictures[0] || null;
-
-    await user.save();
-
-    return res.json({
-      success: true,
-      profilePictures: user.profilePictures,
-    });
-  } catch (error) {
-    console.error('[REORDER PROFILE PICTURES ERROR]', error);
-    return res
-      .status(500)
-      .json({ message: 'Greška pri promeni redosleda slika' });
   }
 };
 

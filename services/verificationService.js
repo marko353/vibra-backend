@@ -32,9 +32,8 @@ function addDays(date, days) {
 }
 
 function pickRandomChallenge() {
-  const values = Object.values(CHALLENGE_TYPES);
-  const index = crypto.randomInt(0, values.length);
-  const challengeType = values[index];
+  // Drugi korak je uvek osmeh, okretanje glave je izbačeno
+  const challengeType = Object.values(CHALLENGE_TYPES).find((v) => /smile/i.test(v));
   return {
     challengeType,
     challengeInstruction: CHALLENGE_INSTRUCTIONS[challengeType],

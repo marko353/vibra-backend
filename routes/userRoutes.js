@@ -401,8 +401,7 @@ router.delete(
 );
 /*=================== phone Login ===================== */
 router.get("/phone", authMiddleware, phoneController.getPhoneStatus);
-router.post("/phone/send-code", authMiddleware, phoneController.sendAddPhoneCode);
-router.post("/phone/verify", authMiddleware, phoneController.verifyAddPhone);
+router.post("/phone", authMiddleware, phoneController.addPhone);
 router.delete("/phone", authMiddleware, phoneController.removePhone);
 
 router.post('/sync-premium', authMiddleware, syncPremium);

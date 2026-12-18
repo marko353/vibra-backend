@@ -1,53 +1,59 @@
 // services/phoneVerification.js
 //
-// Slanje i provera SMS koda preko Twilio Verify.
-// Twilio sam generiše kod, vodi računa o isteku (10 min) i ograničava broj pokušaja.
+// Provera telefona preko Firebase Phone Auth.
+// SMS kod šalje i proverava Firebase na klijentu. Backend samo proverava
+// Firebase ID token koji aplikacija pošalje posle uspešne potvrde koda.
 //
-// Potrebne env promenljive:
-//   TWILIO_ACCOUNT_SID
-//   TWILIO_AUTH_TOKEN
-//   TWILIO_VERIFY_SERVICE_SID
-//
-// Razvojni režim: ako TWILIO_VERIFY_SERVICE_SID nije podešen, a NODE_ENV nije
-// "production", SMS se ne šalje i važi fiksni kod 123456, da možeš da testiraš
-// tok bez Twilio naloga. U produkciji se ovo nikad ne uključuje.
-console.log("NODE_ENV =", process.env.NODE_ENV);
+// Potrebno:
+//   npm i firebase-admin
+//   Na Vercelu: env promenljiva FIREBASE_SERVICE_ACCOUNT sa celim JSON-om
+//   service account ključa (fajl iz config/ se ne deploy-uje jer je u .gitignore).
+//   Lokalno može i dalje fajl config/firebase-service-account.json.
 
-const DEV_CODE = "123456";
+const admin = require("firebase-admin");
 
-const isDevMode = () =>
-  process.env.NODE_ENV !== "production" && !process.env.TWILIO_VERIFY_SERVICE_SID;
+// Koliko dugo posle potvrde koda token važi za prijavu/registraciju (sekunde)
+const MAX_TOKEN_AGE_SECONDS = 5 * 60;
 
-let twilioClient = null;
-const getClient = () => {
-  if (!twilioClient) {
-    const twilio = require("twilio");
-    twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
+const getApp = () => {
+  if (admin.apps.length) return admin.app();
+
+  let serviceAccount;
+  if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+    serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+  } else {
+    serviceAccount = require("../config/firebase-service-account.json");
   }
-  return twilioClient;
+
+  return admin.initializeApp({
+    credential: admin.credential.cert(serviceAccount),
+  });
 };
 
-const verifyService = () =>
-  getClient().verify.v2.services(process.env.TWILIO_VERIFY_SERVICE_SID);
-
-exports.sendVerification = async (phone) => {
-  if (isDevMode()) {
-    console.warn(`⚠️ [DEV] Twilio nije podešen, SMS se ne šalje. Važi kod ${DEV_CODE}`);
-    return;
+/**
+ * Proverava Firebase ID token dobijen posle potvrde SMS koda.
+ * Vraća broj telefona u E.164 formatu (npr. +381641234567).
+ * Baca grešku ako token nije validan, nije phone token ili je prestar.
+ */
+exports.verifyFirebasePhoneToken = async (idToken) => {
+  if (!idToken || typeof idToken !== "string") {
+    throw new Error("Missing token");
   }
-  await verifyService().verifications.create({ to: phone, channel: "sms" });
-};
 
-/** Vraća true samo ako je kod tačan i nije istekao */
-exports.checkVerification = async (phone, code) => {
-  if (isDevMode()) return code === DEV_CODE;
+  getApp();
+  const decoded = await admin.auth().verifyIdToken(idToken);
 
-  try {
-    const result = await verifyService().verificationChecks.create({ to: phone, code });
-    return result.status === "approved";
-  } catch (err) {
-    // 20404: ne postoji aktivna provera za ovaj broj (istekla ili nikad poslata)
-    if (err?.code === 20404) return false;
-    throw err;
+  if (decoded.firebase?.sign_in_provider !== "phone") {
+    throw new Error("Token is not a phone sign-in token");
   }
+  if (!decoded.phone_number) {
+    throw new Error("Token has no phone number");
+  }
+
+  const age = Math.floor(Date.now() / 1000) - decoded.auth_time;
+  if (age > MAX_TOKEN_AGE_SECONDS) {
+    throw new Error("Token too old, verify the phone number again");
+  }
+
+  return decoded.phone_number;
 };

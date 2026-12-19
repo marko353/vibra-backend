@@ -1,18 +1,13 @@
 // controllers/phoneController.js
 //
-// Telefon kao dodatni način prijave. Kod šalje i proverava naš server
-// (services/otpService.js), a ne Firebase.
-//  - Javne rute (login):     sendLoginCode, loginWithPhone
-//  - Rute za prijavljene:    getPhoneStatus, sendAddPhoneCode, addPhone, removePhone
+// Telefon kao dodatni način prijave (Firebase Phone Auth).
+// SMS kod šalje i proverava Firebase na klijentu, backend proverava samo ID token.
+//  - Javne rute (login):     loginWithPhone
+//  - Rute za prijavljene:    getPhoneStatus, addPhone, removePhone
 
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
-const {
-  OtpError,
-  normalizeAndValidatePhone,
-  sendCode,
-  verifyCode,
-} = require("../services/otpService");
+const { verifyFirebasePhoneToken } = require("../services/phoneVerification");
 
 const AUTH_TOKEN_EXPIRES_IN = "365d";
 
@@ -22,38 +17,26 @@ const AUTH_TOKEN_EXPIRES_IN = "365d";
 const maskPhone = (phone) =>
   phone ? `${phone.slice(0, 4)}${"•".repeat(Math.max(phone.length - 7, 3))}${phone.slice(-3)}` : null;
 
-// OtpError ide klijentu sa svojim kodom, sve ostalo je 500.
-const respondError = (res, err, context) => {
-  if (err instanceof OtpError) {
-    return res.status(err.status).json({ code: err.code, message: err.message });
-  }
-  console.error(`❌ [phone:${context}]`, err?.message);
-  return res.status(500).json({ message: "Server error" });
-};
-
-// ═════════════════════════════════════════════════════════════
-// JAVNE RUTE (login brojem)
-// ═════════════════════════════════════════════════════════════
-
-// POST /api/auth/phone/send-code   { phone }
-// Namerno ne otkriva da li nalog postoji; to se saznaje tek posle ispravnog koda.
-exports.sendLoginCode = async (req, res) => {
+// Proverava Firebase token. Vraća broj ili null (a odgovor 401 je već poslat).
+// Broj se uzima ISKLJUČIVO iz tokena, nikad iz tela zahteva.
+const getVerifiedPhone = async (req, res, context) => {
   try {
-    const { channel } = await sendCode(req.body?.phone);
-    return res.status(200).json({ channel });
+    return await verifyFirebasePhoneToken(req.body?.idToken);
   } catch (err) {
-    return respondError(res, err, "send-login");
+    console.error(`❌ [phone:${context}] token odbijen:`, err?.code || err?.message);
+    res.status(401).json({ message: "Phone verification failed. Please verify your number again." });
+    return null;
   }
 };
 
-// POST /api/auth/phone-login   { phone, code }
+// ═════════════════════════════════════════════════════════════
+// JAVNA RUTA (login brojem)
+// ═════════════════════════════════════════════════════════════
+
+// POST /api/auth/phone-login   { idToken }
 exports.loginWithPhone = async (req, res) => {
-  let phone;
-  try {
-    phone = await verifyCode(req.body?.phone, req.body?.code);
-  } catch (err) {
-    return respondError(res, err, "login-verify");
-  }
+  const phone = await getVerifiedPhone(req, res, "login");
+  if (!phone) return;
 
   try {
     const user = await User.findOne({ phone, phoneVerified: true });
@@ -112,35 +95,11 @@ exports.getPhoneStatus = async (req, res) => {
   }
 };
 
-// POST /api/user/phone/send-code   { phone }
-// Proverava zauzetost pre slanja, da se ne troši poruka na broj koji ionako ne može da se doda.
-exports.sendAddPhoneCode = async (req, res) => {
-  try {
-    const phone = normalizeAndValidatePhone(req.body?.phone);
-
-    const takenByOther = await User.exists({ phone, _id: { $ne: req.user.id } });
-    if (takenByOther) {
-      return res.status(409).json({
-        code: "PHONE_IN_USE",
-        message: "This number is already linked to another account.",
-      });
-    }
-
-    const { channel } = await sendCode(phone);
-    return res.status(200).json({ channel });
-  } catch (err) {
-    return respondError(res, err, "send-add");
-  }
-};
-
-// POST /api/user/phone   { phone, code }
+// POST /api/user/phone   { idToken }
+// Zamenjuje stare send-code + verify rute.
 exports.addPhone = async (req, res) => {
-  let phone;
-  try {
-    phone = await verifyCode(req.body?.phone, req.body?.code);
-  } catch (err) {
-    return respondError(res, err, "add-verify");
-  }
+  const phone = await getVerifiedPhone(req, res, "add");
+  if (!phone) return;
 
   try {
     const takenByOther = await User.exists({ phone, _id: { $ne: req.user.id } });

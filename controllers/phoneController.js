@@ -1,52 +1,94 @@
 // controllers/phoneController.js
 //
-// Telefon kao dodatni način prijave (Firebase Phone Auth).
-// SMS kod šalje i proverava Firebase na klijentu, backend proverava samo ID token.
-//  - Javne rute (login):     loginWithPhone
-//  - Rute za prijavljene:    getPhoneStatus, addPhone, removePhone
+// Telefon kao dodatni način prijave.
+//  - Javne rute (login):        sendPhoneLoginCode, verifyPhoneLoginCode
+//  - Rute za prijavljene:        getPhoneStatus, sendAddPhoneCode, verifyAddPhone, removePhone
+//
+// Broj se u bazi čuva samo ako je potvrđen SMS kodom (phoneVerified: true),
+// a prijava brojem radi samo za brojeve koji su već povezani sa nalogom.
 
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
-const { verifyFirebasePhoneToken } = require("../services/phoneVerification");
+const { sendVerification, checkVerification } = require("../services/phoneVerification");
 
+// Isti rok kao u authController (drži ih usklađenim)
 const AUTH_TOKEN_EXPIRES_IN = "365d";
 
 // ─── Pomoćne funkcije ─────────────────────────────────────────
 
-// "+381641234567" -> "+381•••••567"
+// E.164: plus, cifra 1-9, ukupno 8 do 15 cifara. Server NE veruje klijentu,
+// klijent šalje već normalizovan broj, ali ga ovde ponovo proveravamo.
+const isValidE164 = (phone) =>
+  typeof phone === "string" && /^\+[1-9]\d{7,14}$/.test(phone);
+
+const isValidCode = (code) => typeof code === "string" && /^\d{6}$/.test(code);
+
+// "+381641234567" -> "+381•••••567" (pun broj se nikad ne vraća klijentu)
 const maskPhone = (phone) =>
   phone ? `${phone.slice(0, 4)}${"•".repeat(Math.max(phone.length - 7, 3))}${phone.slice(-3)}` : null;
 
-// Proverava Firebase token. Vraća broj ili null (a odgovor 401 je već poslat).
-// Broj se uzima ISKLJUČIVO iz tokena, nikad iz tela zahteva.
-const getVerifiedPhone = async (req, res, context) => {
-  try {
-    return await verifyFirebasePhoneToken(req.body?.idToken);
-  } catch (err) {
-    console.error(`❌ [phone:${context}] token odbijen:`, err?.code || err?.message);
-    res.status(401).json({ message: "Phone verification failed. Please verify your number again." });
-    return null;
+// Greške iz Twilija. Broj telefona se namerno ne loguje.
+const handleProviderError = (err, res, context) => {
+  const code = err?.code;
+
+  // 60203: previše pokušaja slanja, 60202: previše pokušaja provere, 60212/20429: previše zahteva
+  if ([60203, 60202, 60212, 20429].includes(code) || err?.status === 429) {
+    return res.status(429).json({ message: "Too many attempts. Please try again later." });
   }
+  // 60200: neispravan broj
+  if (code === 60200) {
+    return res.status(400).json({ message: "Invalid phone number" });
+  }
+
+  console.error(`❌ [phone:${context}] greška provajdera:`, code, err?.message);
+  return res.status(500).json({ message: "Could not process the request. Please try again." });
 };
 
 // ═════════════════════════════════════════════════════════════
-// JAVNA RUTA (login brojem)
+// JAVNE RUTE (login brojem)
 // ═════════════════════════════════════════════════════════════
 
-// POST /api/auth/phone-login   { idToken }
-exports.loginWithPhone = async (req, res) => {
-  const phone = await getVerifiedPhone(req, res, "login");
-  if (!phone) return;
+// POST /api/auth/send-code   { phone }
+// Uvek isti odgovor, bez obzira da li broj ima nalog (ne otkrivamo ko je registrovan).
+exports.sendPhoneLoginCode = async (req, res) => {
+  const phone = req.body?.phone;
+
+  if (!isValidE164(phone)) {
+    return res.status(400).json({ message: "Invalid phone number" });
+  }
 
   try {
+    await sendVerification(phone);
+    return res.status(200).json({ message: "Code sent" });
+  } catch (err) {
+    return handleProviderError(err, res, "login-send");
+  }
+};
+
+// POST /api/auth/verify-code   { phone, code }
+exports.verifyPhoneLoginCode = async (req, res) => {
+  const { phone, code } = req.body || {};
+
+  if (!isValidE164(phone) || !isValidCode(code)) {
+    return res.status(400).json({ message: "Invalid phone number or code" });
+  }
+
+  try {
+    const approved = await checkVerification(phone, code);
+    if (!approved) {
+      return res.status(400).json({ message: "Invalid or expired code" });
+    }
+
+    // Kod je tačan: broj je dokazan. Sad tražimo nalog povezan sa tim brojem.
     const user = await User.findOne({ phone, phoneVerified: true });
 
     if (!user) {
-      // Broj je potvrđen, ali nema naloga: vraćamo phoneToken za registraciju
-      // (isti mehanizam kao ranije, authController.js ostaje nepromenjen).
+      // Klijent na ovo prikazuje "No account linked to this number" + registraciju.
+      // phoneToken je dokaz da je broj potvrđen SMS kodom (važi 15 min). Registracija
+      // ga prima umesto broja iz tela zahteva, pa se potvrda ne može lažirati.
       const phoneToken = jwt.sign(
         { phone, purpose: "phone-signup" },
-        process.env.JWT_SECRET + ":phone-signup",
+        process.env.JWT_SECRET + ":phone-signup", // isto kao u authController.js
         { expiresIn: "15m" }
       );
 
@@ -69,16 +111,16 @@ exports.loginWithPhone = async (req, res) => {
       token,
     });
   } catch (err) {
-    console.error("❌ [phone:login]", err?.message);
-    return res.status(500).json({ message: "Server error" });
+    return handleProviderError(err, res, "login-verify");
   }
 };
 
 // ═════════════════════════════════════════════════════════════
-// RUTE ZA PRIJAVLJENE KORISNIKE
+// RUTE ZA PRIJAVLJENE KORISNIKE (dodavanje broja na nalog)
 // ═════════════════════════════════════════════════════════════
 
 // GET /api/user/phone
+// Vraća maskiran broj (za prikaz u profilu). Pun broj nikad ne napušta server.
 exports.getPhoneStatus = async (req, res) => {
   try {
     const user = await User.findById(req.user.id).select("+phone phoneVerified");
@@ -95,13 +137,49 @@ exports.getPhoneStatus = async (req, res) => {
   }
 };
 
-// POST /api/user/phone   { idToken }
-// Zamenjuje stare send-code + verify rute.
-exports.addPhone = async (req, res) => {
-  const phone = await getVerifiedPhone(req, res, "add");
-  if (!phone) return;
+// POST /api/user/phone/send-code   { phone }
+exports.sendAddPhoneCode = async (req, res) => {
+  const phone = req.body?.phone;
+
+  if (!isValidE164(phone)) {
+    return res.status(400).json({ message: "Invalid phone number" });
+  }
 
   try {
+    // Broj već pripada drugom nalogu: ne šaljemo SMS
+    const takenByOther = await User.exists({
+      phone,
+      phoneVerified: true,
+      _id: { $ne: req.user.id },
+    });
+    if (takenByOther) {
+      return res.status(409).json({
+        code: "PHONE_IN_USE",
+        message: "This number is already linked to another account.",
+      });
+    }
+
+    await sendVerification(phone);
+    return res.status(200).json({ message: "Code sent" });
+  } catch (err) {
+    return handleProviderError(err, res, "add-send");
+  }
+};
+
+// POST /api/user/phone/verify   { phone, code }
+exports.verifyAddPhone = async (req, res) => {
+  const { phone, code } = req.body || {};
+
+  if (!isValidE164(phone) || !isValidCode(code)) {
+    return res.status(400).json({ message: "Invalid phone number or code" });
+  }
+
+  try {
+    const approved = await checkVerification(phone, code);
+    if (!approved) {
+      return res.status(400).json({ message: "Invalid or expired code" });
+    }
+
     const takenByOther = await User.exists({ phone, _id: { $ne: req.user.id } });
     if (takenByOther) {
       return res.status(409).json({
@@ -110,6 +188,8 @@ exports.addPhone = async (req, res) => {
       });
     }
 
+    // updateOne (ne save/findOneAndUpdate): zaobilazi validaciju i logove šeme,
+    // pa se broj ne ispisuje u konzoli
     await User.updateOne(
       { _id: req.user.id },
       { $set: { phone, phoneVerified: true } }
@@ -117,18 +197,19 @@ exports.addPhone = async (req, res) => {
 
     return res.status(200).json({ phone: maskPhone(phone), verified: true });
   } catch (err) {
+    // 11000: duplikat jedinstvenog indeksa (dve istovremene potvrde istog broja)
     if (err?.code === 11000) {
       return res.status(409).json({
         code: "PHONE_IN_USE",
         message: "This number is already linked to another account.",
       });
     }
-    console.error("❌ [phone:add]", err?.message);
-    return res.status(500).json({ message: "Server error" });
+    return handleProviderError(err, res, "add-verify");
   }
 };
 
 // DELETE /api/user/phone
+// Uklanja broj sa naloga. Email ostaje način prijave (obavezan je), pa se niko ne zaključava.
 exports.removePhone = async (req, res) => {
   try {
     await User.updateOne(

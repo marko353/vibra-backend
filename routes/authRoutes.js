@@ -19,6 +19,7 @@ router.post("/google", googleLogin);
 router.post("/forgot-password", forgotPassword);
 router.post("/reset-password", resetPassword);
 router.get("/reset-password-redirect", resetPasswordRedirect);
-router.post("/phone-login", phoneController.loginWithPhone);
+router.post("/send-code", phoneController.sendPhoneLoginCode);
+router.post("/verify-code", phoneController.verifyPhoneLoginCode);
 
 module.exports = router;

@@ -41,6 +41,9 @@ const { ServiceError } = require("./services/verificationService");
 dotenv.config();
 
 const app = express();
+// Render je ispred servera (reverse proxy). Bez ovoga svi korisnici dele jednu IP adresu
+// i ograničenje po IP adresi (middleware/otpRateLimit.js) blokira sve odjednom.
+app.set("trust proxy", 1);
 const server = http.createServer(app);
 
 // ================= SOCKET.IO =================

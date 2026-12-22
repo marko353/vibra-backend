@@ -2891,6 +2891,7 @@ exports.getUserFilters = async (req, res) => {
   }
 };
 
+
 // ================= UNMATCH =================
 
 exports.unmatchUser = async (req, res) => {
@@ -2904,56 +2905,86 @@ exports.unmatchUser = async (req, res) => {
       });
     }
 
-    const conversation =
-      await Conversation.findOne({
-        _id: chatId,
-        "participants.user": currentUserId,
-      });
+    const session = await mongoose.startSession();
 
-    if (!conversation) {
+    let conversationFound = false;
+    let otherUserId = null;
+
+    try {
+      await session.withTransaction(async () => {
+        conversationFound = false;
+        otherUserId = null;
+
+        const conversation =
+          await Conversation.findOne({
+            _id: chatId,
+            "participants.user": currentUserId,
+          }).session(session);
+
+        if (!conversation) return;
+
+        const otherParticipant =
+          conversation.participants.find(
+            (p) =>
+              p.user &&
+              !p.user.equals(currentUserId)
+          );
+
+        otherUserId =
+          otherParticipant?.user || null;
+
+        // Brisanje poruka unutar transakcije.
+        await Message.deleteMany(
+          {
+            conversationId: conversation._id,
+          },
+          { session }
+        );
+
+        // Brisanje konverzacije.
+        await Conversation.findByIdAndDelete(
+          conversation._id,
+          { session }
+        );
+
+        // Uklanjanje matcha kod oba korisnika.
+        if (otherUserId) {
+          await User.updateOne(
+            { _id: currentUserId },
+            {
+              $pull: {
+                matches: otherUserId,
+              },
+            },
+            { session }
+          );
+
+          await User.updateOne(
+            { _id: otherUserId },
+            {
+              $pull: {
+                matches: currentUserId,
+              },
+            },
+            { session }
+          );
+        }
+
+        conversationFound = true;
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    if (!conversationFound) {
       return res.status(404).json({
         message:
           "Spoj ili razgovor nisu pronađeni.",
       });
     }
 
-    const otherParticipant =
-      conversation.participants.find(
-        (p) =>
-          p.user &&
-          !p.user.equals(currentUserId)
-      );
-
-    const otherUserId =
-      otherParticipant?.user || null;
-
-    await Message.deleteMany({
-      conversationId: conversation._id,
-    });
-
-    await Conversation.findByIdAndDelete(
-      conversation._id
-    );
-
+    // Socket dogadjaj tek nakon uspesne transakcije.
     if (otherUserId) {
-      await User.updateOne(
-        { _id: currentUserId },
-        {
-          $pull: {
-            matches: otherUserId,
-          },
-        }
-      );
-
-      await User.updateOne(
-        { _id: otherUserId },
-        {
-          $pull: {
-            matches: currentUserId,
-          },
-        }
-      );
-
       await safely("unmatch socket", async () => {
         const targetSockets =
           global.onlineUsers?.get(
@@ -2988,94 +3019,137 @@ exports.unmatchUser = async (req, res) => {
     });
   }
 };
-
 // ================= APPLY BLOCK =================
 
 async function applyBlock(
   currentUserId,
   targetUserId
 ) {
-  const targetExists = await User.exists({
-    _id: targetUserId,
-  });
+  const session = await mongoose.startSession();
 
-  if (!targetExists) return false;
+  let blocked = false;
+  let conversationId = null;
 
-  await User.updateOne(
-    { _id: currentUserId },
-    {
-      $addToSet: {
-        blockedUsers: targetUserId,
-      },
-      $pull: {
-        matches: targetUserId,
-        likes: targetUserId,
-        superLikedBy: targetUserId,
-      },
-    }
-  );
+  try {
+    await session.withTransaction(async () => {
+      blocked = false;
+      conversationId = null;
 
-  await User.updateOne(
-    { _id: targetUserId },
-    {
-      $pull: {
-        matches: currentUserId,
-        likes: currentUserId,
-        superLikedBy: currentUserId,
-      },
-    }
-  );
+      const targetExists = await User.exists({
+        _id: targetUserId,
+      }).session(session);
 
-  // Očisti Rewind zapis samo za blokirani par, u oba smera.
-  await User.updateMany(
-    {
-      $or: [
+      if (!targetExists) return;
+
+      const current = await User.updateOne(
+        { _id: currentUserId },
         {
-          _id: currentUserId,
-          "lastSwipe.targetUserId": targetUserId,
+          $addToSet: {
+            blockedUsers: targetUserId,
+          },
+          $pull: {
+            matches: targetUserId,
+            likes: targetUserId,
+            superLikedBy: targetUserId,
+          },
+        },
+        { session }
+      );
+
+      if (current.matchedCount !== 1) {
+        throw new Error(
+          "Blocking user not found"
+        );
+      }
+
+      const target = await User.updateOne(
+        { _id: targetUserId },
+        {
+          $pull: {
+            matches: currentUserId,
+            likes: currentUserId,
+            superLikedBy: currentUserId,
+          },
+        },
+        { session }
+      );
+
+      if (target.matchedCount !== 1) {
+        throw new Error(
+          "Blocked user not found"
+        );
+      }
+
+      // Cisti Rewind zapis samo za blokirani par.
+      await User.updateMany(
+        {
+          $or: [
+            {
+              _id: currentUserId,
+              "lastSwipe.targetUserId": targetUserId,
+            },
+            {
+              _id: targetUserId,
+              "lastSwipe.targetUserId": currentUserId,
+            },
+          ],
         },
         {
-          _id: targetUserId,
-          "lastSwipe.targetUserId": currentUserId,
+          $unset: {
+            lastSwipe: "",
+          },
         },
-      ],
-    },
-    { $unset: { lastSwipe: "" } }
-  );
+        { session }
+      );
 
-  const conversation =
-    await Conversation.findOne({
-      "participants.user": {
-        $all: [
-          currentUserId,
-          targetUserId,
-        ],
-      },
+      const conversation =
+        await Conversation.findOne({
+          "participants.user": {
+            $all: [
+              currentUserId,
+              targetUserId,
+            ],
+          },
+        }).session(session);
+
+      if (conversation) {
+        await Message.deleteMany(
+          {
+            conversationId: conversation._id,
+          },
+          { session }
+        );
+
+        await Conversation.findByIdAndDelete(
+          conversation._id,
+          { session }
+        );
+
+        conversationId =
+          conversation._id.toString();
+      }
+
+      blocked = true;
     });
-
-  if (conversation) {
-    await Message.deleteMany({
-      conversationId: conversation._id,
-    });
-
-    await Conversation.findByIdAndDelete(
-      conversation._id
-    );
+  } finally {
+    await session.endSession();
   }
 
+  if (!blocked) return false;
+
+  // Socket dogadjaj tek nakon uspesne transakcije.
   await safely("block socket", async () => {
     const targetSockets =
       global.onlineUsers?.get(
         targetUserId.toString()
       );
 
-    if (targetSockets && conversation) {
+    if (targetSockets && conversationId) {
       targetSockets.forEach((sid) => {
         global.io
           .to(sid)
           .emit("conversationRemoved", {
-            conversationId:
-              conversation._id.toString(),
+            conversationId,
           });
       });
     }

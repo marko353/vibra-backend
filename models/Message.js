@@ -55,4 +55,10 @@ const messageSchema = new mongoose.Schema({
   },
 }, { timestamps: true });
 
+// Indeks za brzo učitavanje istorije razgovora
+messageSchema.index({
+  conversationId: 1,
+  _id: -1,
+});
+
 module.exports = mongoose.model('Message', messageSchema);

@@ -1221,19 +1221,12 @@ function toDiscoverProfile(
   return out;
 }
 
-async function buildDiscoverBaseFilter(user, query) {
+async function buildDiscoverBaseFilter(user) {
   const ageRange =
     user.filters?.ageRange || [18, 99];
 
-  const min =
-    Number(query.minAge) ||
-    ageRange[0] ||
-    18;
-
-  const max =
-    Number(query.maxAge) ||
-    ageRange[1] ||
-    99;
+  const min = ageRange[0] || 18;
+  const max = ageRange[1] || 99;
 
   const { minBirthDate, maxBirthDate } =
     getBirthDateRange(min, max);
@@ -1263,8 +1256,7 @@ async function buildDiscoverBaseFilter(user, query) {
     ...(user.dislikes || [])
   );
 
-  const genderFilter =
-    query.gender || user.filters?.gender;
+  const genderFilter = user.filters?.gender;
 
   if (
     genderFilter === "male" ||
@@ -1273,198 +1265,256 @@ async function buildDiscoverBaseFilter(user, query) {
     filter.gender = genderFilter;
   }
 
-  const savedDistance = Number(user.filters?.distance);
-
-  const defaultDistanceKm =
-    Number.isFinite(savedDistance) && savedDistance > 0
-      ? savedDistance
-      : 50;
-
-  applyGeoFilter(
-    filter,
-    buildGeoFilter(
-      user,
-      {
-        ...query,
-        maxDistance: query.maxDistance || defaultDistanceKm,
-      },
-      defaultDistanceKm
-    )
-  );
+  // Discover nema geografsko ograničenje.
 
   return filter;
 }
 
 exports.getDiscoverFeed = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
+    // Najviše tri pokušaja generisanja i završno čitanje.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const user = await User.findById(req.user.id).lean();
 
-    if (!user) {
-      return res.status(404).json({
-        message: "User not found",
-      });
-    }
+      if (!user) {
+        return res.status(404).json({
+          message: "User not found",
+        });
+      }
 
-    const now = Date.now();
+      const now = Date.now();
 
-    const myCoords =
-  resolveGeoCoords(user, req.query);
-  
-    const batchGeneratedAt =
-      user.discoverBatchGeneratedAt
-        ? user.discoverBatchGeneratedAt.getTime()
-        : null;
+      const myCoords = resolveGeoCoords(user, req.query);
 
-    const batchIsFresh =
-      batchGeneratedAt !== null &&
-      now - batchGeneratedAt >= 0 &&
-      now - batchGeneratedAt < DISCOVER_BATCH_WINDOW_MS;
+      const batchGeneratedAt =
+        user.discoverBatchGeneratedAt
+          ? user.discoverBatchGeneratedAt.getTime()
+          : null;
 
-    let recommendedIds =
-      user.discoverRecommendedIds || [];
+      const batchIsFresh =
+        batchGeneratedAt !== null &&
+        now - batchGeneratedAt >= 0 &&
+        now - batchGeneratedAt < DISCOVER_BATCH_WINDOW_MS;
 
-    let sameGoalsIds =
-      user.discoverSameGoalsIds || [];
+      let recommendedIds =
+        user.discoverRecommendedIds || [];
 
-    let newIds =
-      user.discoverNewIds || [];
+      let sameGoalsIds =
+        user.discoverSameGoalsIds || [];
 
-    let generatedAt =
-      user.discoverBatchGeneratedAt;
+      let newIds =
+        user.discoverNewIds || [];
 
-    if (!batchIsFresh) {
-      const filter =
-        await buildDiscoverBaseFilter(
-          user,
-          req.query
+      let generatedAt =
+        user.discoverBatchGeneratedAt;
+
+      if (!batchIsFresh) {
+        if (attempt === 3) break;
+
+        const filter = await buildDiscoverBaseFilter(user);
+
+        const candidates = await User.find(filter)
+          .select(DISCOVER_SELECT_FIELDS)
+          .limit(DISCOVER_CANDIDATE_POOL_SIZE)
+          .lean();
+
+        // Recommended
+        const scored = candidates.map((candidate) => {
+          const sharedInterests =
+            countSharedInterests(
+              user.interests,
+              candidate.interests
+            );
+
+          const relationshipBonus =
+            user.relationshipType &&
+            candidate.relationshipType ===
+              user.relationshipType
+              ? 2
+              : 0;
+
+          return {
+            candidate,
+            score:
+              sharedInterests +
+              relationshipBonus,
+          };
+        });
+
+        scored.sort((a, b) => b.score - a.score);
+
+        const recommended = scored
+          .slice(0, DISCOVER_SECTION_LIMIT)
+          .map((s) => s.candidate);
+
+        recommendedIds = recommended.map(
+          (c) => c._id
         );
 
-      const candidates = await User.find(filter)
-        .select(DISCOVER_SELECT_FIELDS)
-        .limit(DISCOVER_CANDIDATE_POOL_SIZE)
+        // Same dating goals
+        const recommendedSet = new Set(
+          recommendedIds.map((id) =>
+            id.toString()
+          )
+        );
+
+        const sameGoals =
+          user.relationshipType
+            ? candidates
+                .filter(
+                  (c) =>
+                    c.relationshipType ===
+                      user.relationshipType &&
+                    !recommendedSet.has(
+                      c._id.toString()
+                    )
+                )
+                .slice(
+                  0,
+                  DISCOVER_SECTION_LIMIT
+                )
+            : [];
+
+        sameGoalsIds = sameGoals.map(
+          (c) => c._id
+        );
+
+        // New to Vibra
+        const usedIds = [
+          ...recommendedIds,
+          ...sameGoalsIds,
+        ];
+
+        const newMembers = await User.find({
+          ...filter,
+          _id: {
+            $nin: [
+              ...filter._id.$nin,
+              ...usedIds,
+            ],
+          },
+          createdAt: {
+            $gte: new Date(
+              now - DISCOVER_NEW_WINDOW_MS
+            ),
+          },
+        })
+          .select(DISCOVER_SELECT_FIELDS)
+          .limit(DISCOVER_NEW_LIMIT)
+          .lean();
+
+        newIds = newMembers.map((c) => c._id);
+
+        generatedAt = new Date(now);
+
+        // Upis je uslovan: druga instanca ili promena filtera
+        // ne smeju biti prepisani starijim zahtevom.
+        await User.updateOne(
+          {
+            _id: user._id,
+            discoverBatchGeneratedAt:
+              user.discoverBatchGeneratedAt ?? null,
+            "filters.ageRange": {
+              $eq: user.filters?.ageRange ?? null,
+            },
+            "filters.gender":
+              user.filters?.gender ?? null,
+          },
+          {
+            $set: {
+              discoverBatchGeneratedAt: generatedAt,
+              discoverRecommendedIds: recommendedIds,
+              discoverSameGoalsIds: sameGoalsIds,
+              discoverNewIds: newIds,
+            },
+          }
+        );
+
+        // Ponovo čitaj bazu čak i kada je upis uspeo.
+        // Svi zahtevi koriste sačuvanu selekciju,
+        // a ne lokalni rezultat.
+        continue;
+      }
+
+      const usersWhoBlockedMe = await User.find({
+        blockedUsers: user._id,
+      })
+        .select("_id")
         .lean();
 
-      candidates.sort((a, b) => {
-        const da = distanceBetween(
-          myCoords,
-          a.location
-        );
-
-        const db = distanceBetween(
-          myCoords,
-          b.location
-        );
-
-        return (
-          (da ?? Infinity) -
-          (db ?? Infinity)
-        );
-      });
-
-      // Recommended
-      const scored = candidates.map((candidate) => {
-        const sharedInterests =
-          countSharedInterests(
-            user.interests,
-            candidate.interests
-          );
-
-        const relationshipBonus =
-          user.relationshipType &&
-          candidate.relationshipType ===
-            user.relationshipType
-            ? 2
-            : 0;
-
-        return {
-          candidate,
-          score:
-            sharedInterests +
-            relationshipBonus,
-        };
-      });
-
-      scored.sort((a, b) => b.score - a.score);
-
-      const recommended = scored
-        .slice(0, DISCOVER_SECTION_LIMIT)
-        .map((s) => s.candidate);
-
-      recommendedIds = recommended.map(
-        (c) => c._id
-      );
-
-      // Same dating goals
-      const recommendedSet = new Set(
-        recommendedIds.map((id) =>
-          id.toString()
-        )
-      );
-
-      const sameGoals =
-        user.relationshipType
-          ? candidates
-              .filter(
-                (c) =>
-                  c.relationshipType ===
-                    user.relationshipType &&
-                  !recommendedSet.has(
-                    c._id.toString()
-                  )
-              )
-              .slice(
-                0,
-                DISCOVER_SECTION_LIMIT
-              )
-          : [];
-
-      sameGoalsIds = sameGoals.map(
-        (c) => c._id
-      );
-
-      // New to Vibra
-      const usedIds = [
-        ...recommendedIds,
-        ...sameGoalsIds,
+      const excluded = [
+        ...(user.matches || []),
+        ...(user.blockedUsers || []),
+        ...(user.dislikes || []),
+        ...usersWhoBlockedMe.map((u) => u._id),
       ];
 
-      const newMembers = await User.find({
-        ...filter,
-        _id: {
-          $nin: [
-            ...filter._id.$nin,
-            ...usedIds,
-          ],
-        },
-        createdAt: {
-          $gte: new Date(
-            now - DISCOVER_NEW_WINDOW_MS
-          ),
-        },
-      })
-        .select(DISCOVER_SELECT_FIELDS)
-        .limit(DISCOVER_NEW_LIMIT)
-        .lean();
-
-      newIds = newMembers.map((c) => c._id);
-
-      generatedAt = new Date(now);
-
-      await User.updateOne(
-        { _id: user._id },
-        {
-          $set: {
-            discoverBatchGeneratedAt:
-              generatedAt,
-            discoverRecommendedIds:
-              recommendedIds,
-            discoverSameGoalsIds:
-              sameGoalsIds,
-            discoverNewIds:
-              newIds,
+      const [
+        recommendedDocs,
+        sameGoalsDocs,
+        newDocs,
+        likedIds,
+      ] = await Promise.all([
+        User.find({
+          _id: {
+            $in: recommendedIds,
+            $nin: excluded,
           },
-        }
+        })
+          .select(DISCOVER_SELECT_FIELDS)
+          .lean(),
+
+        User.find({
+          _id: {
+            $in: sameGoalsIds,
+            $nin: excluded,
+          },
+        })
+          .select(DISCOVER_SELECT_FIELDS)
+          .lean(),
+
+        User.find({
+          _id: {
+            $in: newIds,
+            $nin: excluded,
+          },
+        })
+          .select(DISCOVER_SELECT_FIELDS)
+          .lean(),
+
+        getLikedByMeIds(
+          user._id,
+          [
+            ...recommendedIds,
+            ...sameGoalsIds,
+            ...newIds,
+          ]
+        ),
+      ]);
+
+      const likedSet = new Set(
+        likedIds.map((id) => id.toString())
       );
+
+      const orderBy = (docs, ids) => {
+        const map = new Map(
+          docs.map((d) => [
+            d._id.toString(),
+            d,
+          ])
+        );
+
+        return ids
+          .map((id) => map.get(id.toString()))
+          .filter(Boolean)
+          .map((d) =>
+            toDiscoverProfile(
+              d,
+              likedSet.has(d._id.toString()),
+              myCoords
+            )
+          );
+      };
 
       return res.status(200).json({
         generatedAt:
@@ -1475,138 +1525,28 @@ exports.getDiscoverFeed = async (req, res) => {
           DISCOVER_BATCH_WINDOW_MS
         ).toISOString(),
 
-        recommended: recommended.map((c) =>
-          toDiscoverProfile(
-            c,
-            false,
-            myCoords
-          )
-        ),
+        recommended:
+          orderBy(
+            recommendedDocs,
+            recommendedIds
+          ),
 
-        sameGoals: sameGoals.map((c) =>
-          toDiscoverProfile(
-            c,
-            false,
-            myCoords
-          )
-        ),
+        sameGoals:
+          orderBy(
+            sameGoalsDocs,
+            sameGoalsIds
+          ),
 
-        newMembers: newMembers.map((c) =>
-          toDiscoverProfile(
-            c,
-            false,
-            myCoords
-          )
-        ),
+        newMembers:
+          orderBy(
+            newDocs,
+            newIds
+          ),
       });
     }
 
-    const usersWhoBlockedMe = await User.find({
-      blockedUsers: user._id,
-    })
-      .select("_id")
-      .lean();
-
-    const excluded = [
-      ...(user.matches || []),
-      ...(user.blockedUsers || []),
-      ...(user.dislikes || []),
-      ...usersWhoBlockedMe.map((u) => u._id),
-    ];
-
-    const [
-      recommendedDocs,
-      sameGoalsDocs,
-      newDocs,
-      likedIds,
-    ] = await Promise.all([
-      User.find({
-        _id: {
-          $in: recommendedIds,
-          $nin: excluded,
-        },
-      })
-        .select(DISCOVER_SELECT_FIELDS)
-        .lean(),
-
-      User.find({
-        _id: {
-          $in: sameGoalsIds,
-          $nin: excluded,
-        },
-      })
-        .select(DISCOVER_SELECT_FIELDS)
-        .lean(),
-
-      User.find({
-        _id: {
-          $in: newIds,
-          $nin: excluded,
-        },
-      })
-        .select(DISCOVER_SELECT_FIELDS)
-        .lean(),
-
-      getLikedByMeIds(
-        user._id,
-        [
-          ...recommendedIds,
-          ...sameGoalsIds,
-          ...newIds,
-        ]
-      ),
-    ]);
-
-    const likedSet = new Set(
-      likedIds.map((id) => id.toString())
-    );
-
-    const orderBy = (docs, ids) => {
-      const map = new Map(
-        docs.map((d) => [
-          d._id.toString(),
-          d,
-        ])
-      );
-
-      return ids
-        .map((id) => map.get(id.toString()))
-        .filter(Boolean)
-        .map((d) =>
-          toDiscoverProfile(
-            d,
-            likedSet.has(d._id.toString()),
-            myCoords
-          )
-        );
-    };
-
-    return res.status(200).json({
-      generatedAt:
-        generatedAt.toISOString(),
-
-      expiresAt: new Date(
-        generatedAt.getTime() +
-        DISCOVER_BATCH_WINDOW_MS
-      ).toISOString(),
-
-      recommended:
-        orderBy(
-          recommendedDocs,
-          recommendedIds
-        ),
-
-      sameGoals:
-        orderBy(
-          sameGoalsDocs,
-          sameGoalsIds
-        ),
-
-      newMembers:
-        orderBy(
-          newDocs,
-          newIds
-        ),
+    return res.status(503).json({
+      message: "Discover selection changed. Please try again.",
     });
   } catch (error) {
     console.error(
@@ -2339,7 +2279,6 @@ exports.getMatchesAndConversations = async (req, res) => {
 };
 
 // ================= GET MESSAGES =================
-
 exports.getMessages = async (req, res) => {
   try {
     const { chatId } = req.params;
@@ -2361,26 +2300,57 @@ exports.getMessages = async (req, res) => {
       return res.status(200).json([]);
     }
 
-    const messages = await Message.find({
-      conversationId: chatId,
-    }).sort({
-      createdAt: -1,
-    });
+    const { limit, before } = req.query;
 
-    res.status(200).json(messages);
+    const requestedLimit =
+      typeof limit === "string" || typeof limit === "number"
+        ? Number(limit)
+        : NaN;
+
+    const pageSize =
+      Number.isInteger(requestedLimit) && requestedLimit > 0
+        ? Math.min(requestedLimit, 100)
+        : 40;
+
+    const filter = {
+      conversationId: chatId,
+    };
+
+    if (before !== undefined) {
+      if (
+        typeof before !== "string" ||
+        !/^[a-fA-F0-9]{24}$/.test(before) ||
+        !mongoose.Types.ObjectId.isValid(before)
+      ) {
+        return res.status(400).json({
+          message: "Nevalidan before parametar.",
+        });
+      }
+
+      filter._id = {
+        $lt: new mongoose.Types.ObjectId(before),
+      };
+    }
+
+    // Frontend koristi najmanji ObjectId kao kursor.
+    // Redosled i uslov paginacije koriste isto polje.
+    const messages = await Message.find(filter)
+      .sort({ _id: -1 })
+      .limit(pageSize);
+
+    return res.status(200).json(messages);
   } catch (error) {
     console.error(
       "[Controller] GET MESSAGES - Error:",
       error
     );
 
-    res.status(500).json({
+    return res.status(500).json({
       message:
         "Greška na serveru prilikom dohvatanja poruka.",
     });
   }
 };
-
 // ================= POST MESSAGE =================
 
 exports.postMessage = async (req, res) => {
@@ -2766,6 +2736,7 @@ exports.getIncomingLikes = async (req, res) => {
 };
 
 // ================= SAVE USER FILTERS =================
+
 exports.saveUserFilters = async (req, res) => {
   try {
     const userId = req.user.id;
@@ -2783,7 +2754,6 @@ exports.saveUserFilters = async (req, res) => {
 
     let updated = null;
 
-    // Proveravamo samo kompletne, pravilno tipizirane filtere.
     const canCompare =
       Array.isArray(filters.ageRange) &&
       filters.ageRange.length === 2 &&
@@ -2792,12 +2762,12 @@ exports.saveUserFilters = async (req, res) => {
       typeof filters.gender === "string";
 
     if (canCompare) {
-      // Ako su vrednosti iste, sačuvaj filtere bez resetovanja Discovera.
+      // Ako su starost i pol isti, ne resetuj
+      // Discover ni pri promeni distance.
       updated = await User.findOneAndUpdate(
         {
           _id: userId,
           "filters.ageRange": { $eq: filters.ageRange },
-          "filters.distance": filters.distance,
           "filters.gender": filters.gender,
         },
         { $set: { filters } },
@@ -2806,7 +2776,8 @@ exports.saveUserFilters = async (req, res) => {
     }
 
     if (!updated) {
-      // Ako su filteri promenjeni, generiši novu selekciju pri sledećem zahtevu.
+      // Ako su starost ili pol promenjeni
+      // (ili filteri nisu kompletni), obnovi Discover.
       updated = await User.findByIdAndUpdate(
         userId,
         {
@@ -2843,7 +2814,6 @@ exports.saveUserFilters = async (req, res) => {
     });
   }
 };
-
 // ================= GET USER FILTERS =================
 
 exports.getUserFilters = async (req, res) => {

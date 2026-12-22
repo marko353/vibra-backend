@@ -515,12 +515,54 @@ io.on("connection", (socket) => {
     }
   });
 
-  // ================= JOIN CHAT =================
-  socket.on("joinChat", (chatId) => {
-    socket.join(chatId);
-    console.log(`👤 Korisnik ${userId} se pridružio sobi: ${chatId}`);
-  });
+ // ================= JOIN CHAT =================
+socket.on("joinChat", async (chatId, callback) => {
+  const reply = (data) => {
+    if (typeof callback === "function") {
+      callback(data);
+    }
+  };
 
+  try {
+    if (
+      typeof chatId !== "string" ||
+      !/^[a-fA-F0-9]{24}$/.test(chatId) ||
+      !mongoose.Types.ObjectId.isValid(chatId)
+    ) {
+      return reply({
+        status: "error",
+        code: "INVALID_CHAT",
+      });
+    }
+
+    const conversation = await Conversation.exists({
+      _id: chatId,
+      "participants.user": userId,
+    });
+
+    if (!conversation) {
+      return reply({
+        status: "error",
+        code: "CHAT_NOT_FOUND",
+      });
+    }
+
+    if (!socket.connected) return;
+
+    await socket.join(String(conversation._id));
+
+    return reply({
+      status: "ok",
+    });
+  } catch (error) {
+    console.error("[JOIN CHAT] Error:", error.message);
+
+    return reply({
+      status: "error",
+      code: "SERVER_ERROR",
+    });
+  }
+});
   // ================= DISCONNECT =================
   socket.on("disconnect", (reason) => {
     console.log(`🔴 Socket ${socket.id} disconnect (${reason})`);

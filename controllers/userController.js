@@ -1289,8 +1289,6 @@ async function buildDiscoverBaseFilter(user, query) {
   return filter;
 }
 
-// ================= GET DISCOVER FEED =================
-
 exports.getDiscoverFeed = async (req, res) => {
   try {
     const user = await User.findById(req.user.id);
@@ -1312,14 +1310,9 @@ exports.getDiscoverFeed = async (req, res) => {
         : null;
 
     const batchIsFresh =
-      batchGeneratedAt &&
-      now - batchGeneratedAt <
-        DISCOVER_BATCH_WINDOW_MS &&
-      (
-        user.discoverRecommendedIds?.length > 0 ||
-        user.discoverSameGoalsIds?.length > 0 ||
-        user.discoverNewIds?.length > 0
-      );
+      batchGeneratedAt !== null &&
+      now - batchGeneratedAt >= 0 &&
+      now - batchGeneratedAt < DISCOVER_BATCH_WINDOW_MS;
 
     let recommendedIds =
       user.discoverRecommendedIds || [];
@@ -2779,7 +2772,6 @@ exports.getIncomingLikes = async (req, res) => {
 };
 
 // ================= SAVE USER FILTERS =================
-
 exports.saveUserFilters = async (req, res) => {
   try {
     const userId = req.user.id;
@@ -2795,8 +2787,33 @@ exports.saveUserFilters = async (req, res) => {
       });
     }
 
-    const updated =
-      await User.findByIdAndUpdate(
+    let updated = null;
+
+    // Proveravamo samo kompletne, pravilno tipizirane filtere.
+    const canCompare =
+      Array.isArray(filters.ageRange) &&
+      filters.ageRange.length === 2 &&
+      filters.ageRange.every(Number.isFinite) &&
+      Number.isFinite(filters.distance) &&
+      typeof filters.gender === "string";
+
+    if (canCompare) {
+      // Ako su vrednosti iste, sačuvaj filtere bez resetovanja Discovera.
+      updated = await User.findOneAndUpdate(
+        {
+          _id: userId,
+          "filters.ageRange": { $eq: filters.ageRange },
+          "filters.distance": filters.distance,
+          "filters.gender": filters.gender,
+        },
+        { $set: { filters } },
+        { new: true, runValidators: true }
+      ).select("filters");
+    }
+
+    if (!updated) {
+      // Ako su filteri promenjeni, generiši novu selekciju pri sledećem zahtevu.
+      updated = await User.findByIdAndUpdate(
         userId,
         {
           $set: {
@@ -2807,11 +2824,9 @@ exports.saveUserFilters = async (req, res) => {
             discoverNewIds: [],
           },
         },
-        {
-          new: true,
-          runValidators: true,
-        }
+        { new: true, runValidators: true }
       ).select("filters");
+    }
 
     if (!updated) {
       return res.status(404).json({

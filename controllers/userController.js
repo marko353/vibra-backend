@@ -2030,6 +2030,33 @@ exports.undoSwipe = async (req, res) => {
 
     const targetId = last.targetUserId;
 
+    // Rewind nije dozvoljen ako je profil obrisan ili blokiran.
+    const targetUser = await User.findById(targetId)
+      .select("blockedUsers")
+      .lean();
+
+    const blocked =
+      (user.blockedUsers || []).some((id) =>
+        id.equals(targetId)
+      ) ||
+      (targetUser?.blockedUsers || []).some((id) =>
+        id.equals(user._id)
+      );
+
+    if (!targetUser || blocked) {
+      await User.updateOne(
+        {
+          _id: user._id,
+          "lastSwipe.targetUserId": targetId,
+        },
+        { $unset: { lastSwipe: "" } }
+      );
+
+      return res.status(404).json({
+        code: "NOTHING_TO_UNDO",
+      });
+    }
+
     if (
       (user.matches || []).some((id) =>
         id.equals(targetId)
@@ -2972,6 +2999,23 @@ async function applyBlock(
         superLikedBy: currentUserId,
       },
     }
+  );
+
+  // Očisti Rewind zapis samo za blokirani par, u oba smera.
+  await User.updateMany(
+    {
+      $or: [
+        {
+          _id: currentUserId,
+          "lastSwipe.targetUserId": targetUserId,
+        },
+        {
+          _id: targetUserId,
+          "lastSwipe.targetUserId": currentUserId,
+        },
+      ],
+    },
+    { $unset: { lastSwipe: "" } }
   );
 
   const conversation =

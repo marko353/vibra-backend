@@ -1031,6 +1031,44 @@ exports.reorderProfilePictures = async (req, res) => {
   }
 };
 
+// ================= AGE FILTER =================
+
+// Datum rođenja predstavlja kalendarski dan u UTC-u.
+// Raspon uključuje celu najmlađu i najstariju dozvoljenu godinu života.
+function getBirthDateRange(min, max, now = new Date()) {
+  const minAge = Number.isFinite(Number(min))
+    ? Math.max(18, Math.trunc(Number(min)))
+    : 18;
+
+  const maxAge = Number.isFinite(Number(max))
+    ? Math.trunc(Number(max))
+    : 99;
+
+  const cutoff = (yearsAgo) => {
+    const year = now.getUTCFullYear() - yearsAgo;
+    const month = now.getUTCMonth();
+
+    const lastDay = new Date(
+      Date.UTC(year, month + 1, 0)
+    ).getUTCDate();
+
+    return new Date(
+      Date.UTC(
+        year,
+        month,
+        Math.min(now.getUTCDate(), lastDay)
+      )
+    );
+  };
+
+  const minBirthDate = cutoff(maxAge + 1);
+  minBirthDate.setUTCDate(minBirthDate.getUTCDate() + 1);
+
+  const maxBirthDate = cutoff(minAge);
+  maxBirthDate.setUTCHours(23, 59, 59, 999);
+
+  return { minBirthDate, maxBirthDate };
+}
 // ================= POTENTIAL MATCHES =================
 
 exports.getPotentialMatches = async (req, res) => {
@@ -1062,19 +1100,8 @@ exports.getPotentialMatches = async (req, res) => {
     const min = Number(minAge) || 18;
     const max = Number(maxAge) || 99;
 
-    const today = new Date();
-
-    const minBirthDate = new Date(
-      today.getFullYear() - max,
-      today.getMonth(),
-      today.getDate()
-    );
-
-    const maxBirthDate = new Date(
-      today.getFullYear() - min,
-      today.getMonth(),
-      today.getDate()
-    );
+   const { minBirthDate, maxBirthDate } =
+  getBirthDateRange(min, max);
 
     const blockedIds =
       await getBlockedEitherWayIds(user);
@@ -1196,19 +1223,8 @@ async function buildDiscoverBaseFilter(user, query) {
     ageRange[1] ||
     99;
 
-  const today = new Date();
-
-  const minBirthDate = new Date(
-    today.getFullYear() - max,
-    today.getMonth(),
-    today.getDate()
-  );
-
-  const maxBirthDate = new Date(
-    today.getFullYear() - min,
-    today.getMonth(),
-    today.getDate()
-  );
+  const { minBirthDate, maxBirthDate } =
+  getBirthDateRange(min, max);
 
   const blockedIds =
     await getBlockedEitherWayIds(user);
@@ -2692,20 +2708,8 @@ exports.getIncomingLikes = async (req, res) => {
     const max =
       Number(maxAge) || 99;
 
-    const today = new Date();
-
-    const minBirthDate = new Date(
-      today.getFullYear() - max,
-      today.getMonth(),
-      today.getDate()
-    );
-
-    const maxBirthDate = new Date(
-      today.getFullYear() - min,
-      today.getMonth(),
-      today.getDate()
-    );
-
+    const { minBirthDate, maxBirthDate } =
+  getBirthDateRange(min, max);
     const query = {
       _id: {
         $in: incomingLikeIds,

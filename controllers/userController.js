@@ -358,9 +358,8 @@ function toPublicProfile(doc, myCoords) {
   return doc;
 }
 
-// ================= FINALIZE MATCH =================
-// ================= FINALIZE MATCH =================
 
+// ================= FINALIZE MATCH =================
 async function finalizeMatch(userId, targetId) {
   const userIsFirst =
     String(userId) <= String(targetId);
@@ -372,6 +371,11 @@ async function finalizeMatch(userId, targetId) {
   const secondId = userIsFirst
     ? targetId
     : userId;
+
+  const contains = (list, id) =>
+    (list || []).some(
+      (value) => value.equals(id)
+    );
 
   const buildUpdate = (otherId, isSwiper) => ({
     $addToSet: {
@@ -390,58 +394,108 @@ async function finalizeMatch(userId, targetId) {
 
   const session = await mongoose.startSession();
 
-  let won = false;
+  let result = {
+    won: false,
+    code: null,
+  };
 
   try {
     await session.withTransaction(async () => {
-      won = false;
+      result = {
+        won: false,
+        code: null,
+      };
+
+      // Ponovna provera trenutnog stanja korisnika.
+      const firstUser = await User.findById(firstId)
+        .select("matches likes blockedUsers")
+        .session(session)
+        .lean();
+
+      const secondUser = await User.findById(secondId)
+        .select("matches likes blockedUsers")
+        .session(session)
+        .lean();
+
+      if (!firstUser || !secondUser) {
+        result.code = "MATCH_STATE_CHANGED";
+        return;
+      }
+
+      // Provera blokade u oba smera.
+      if (
+        contains(firstUser.blockedUsers, secondId) ||
+        contains(secondUser.blockedUsers, firstId)
+      ) {
+        result.code = "BLOCKED";
+        return;
+      }
+
+      const firstMatched = contains(
+        firstUser.matches,
+        secondId
+      );
+
+      const secondMatched = contains(
+        secondUser.matches,
+        firstId
+      );
+
+      // Match je vec uspesno kreiran.
+      if (firstMatched && secondMatched) {
+        return;
+      }
+
+      // Stanje mora biti uskladjeno.
+      // Obostrani Like i dalje mora da postoji.
+      if (
+        firstMatched ||
+        secondMatched ||
+        !contains(firstUser.likes, secondId) ||
+        !contains(secondUser.likes, firstId)
+      ) {
+        result.code = "MATCH_STATE_CHANGED";
+        return;
+      }
 
       const first = await User.updateOne(
         {
           _id: firstId,
+          blockedUsers: { $ne: secondId },
           matches: { $ne: secondId },
+          likes: secondId,
         },
         buildUpdate(secondId, userIsFirst),
         { session }
       );
 
-      // Match je možda već kreiran drugim zahtevom.
-      if (first.modifiedCount === 0) {
-        const firstMatched = await User.exists({
-          _id: firstId,
-          matches: secondId,
-        }).session(session);
-
-        const secondMatched = await User.exists({
-          _id: secondId,
-          matches: firstId,
-        }).session(session);
-
-        if (!firstMatched || !secondMatched) {
-          throw new Error(
-            "Match state is inconsistent"
-          );
-        }
-
-        return;
+      if (first.modifiedCount !== 1) {
+        throw new Error(
+          "Match state changed during update"
+        );
       }
 
       const second = await User.updateOne(
-        { _id: secondId },
+        {
+          _id: secondId,
+          blockedUsers: { $ne: firstId },
+          matches: { $ne: firstId },
+          likes: firstId,
+        },
         buildUpdate(firstId, !userIsFirst),
         { session }
       );
 
-      if (second.matchedCount !== 1) {
+      if (second.modifiedCount !== 1) {
         throw new Error(
-          "Match participant not found"
+          "Match state changed during update"
         );
       }
 
-      won = true;
+      result.won = true;
     });
 
-    return won;
+    return result;
   } finally {
     await session.endSession();
   }
@@ -1808,10 +1862,19 @@ exports.swipeAction = async (req, res) => {
         superLikeConsumed = false;
       }
 
-      const won = await finalizeMatch(
-        user._id,
-        targetUser._id
-      );
+     const { won, code } = await finalizeMatch(
+  user._id,
+  targetUser._id
+);
+
+if (code) {
+  return res
+    .status(code === "BLOCKED" ? 403 : 409)
+    .json({
+      match: false,
+      code,
+    });
+}
 
       let conversationId = null;
 

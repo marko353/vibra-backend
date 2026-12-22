@@ -187,6 +187,7 @@ async function getOrCreateConversation(
   return conversation;
 }
 
+
 // ================= GEO FILTER =================
 
 function buildGeoFilter(
@@ -194,42 +195,24 @@ function buildGeoFilter(
   query,
   defaultDistanceKm = 200
 ) {
-  const hasQueryCoords =
-    query.latitude && query.longitude;
+  if (!query.maxDistance) return null;
 
-  const userCoords = user?.location?.coordinates;
+  const coords = resolveGeoCoords(user, query);
+  if (!coords) return null;
 
-  const hasUserCoords =
-    Array.isArray(userCoords) &&
-    userCoords.length === 2 &&
-    (userCoords[0] !== 0 || userCoords[1] !== 0);
-
-  if (
-    !query.maxDistance ||
-    !(hasQueryCoords || hasUserCoords)
-  ) {
-    return null;
-  }
-
-  const lat = hasQueryCoords
-    ? Number(query.latitude)
-    : userCoords[1];
-
-  const lon = hasQueryCoords
-    ? Number(query.longitude)
-    : userCoords[0];
+  const requestedDistance = Number(query.maxDistance);
 
   const distanceKm =
-    Number(query.maxDistance) || defaultDistanceKm;
+    Number.isFinite(requestedDistance) &&
+    requestedDistance > 0
+      ? requestedDistance
+      : defaultDistanceKm;
 
   if (
-    !Number.isFinite(lat) ||
-    !Number.isFinite(lon)
+    !Number.isFinite(distanceKm) ||
+    distanceKm <= 0 ||
+    distanceKm >= UNLIMITED_KM
   ) {
-    return null;
-  }
-
-  if (distanceKm >= UNLIMITED_KM) {
     return null;
   }
 
@@ -237,13 +220,12 @@ function buildGeoFilter(
     $near: {
       $geometry: {
         type: "Point",
-        coordinates: [lon, lat],
+        coordinates: coords,
       },
       $maxDistance: distanceKm * 1000,
     },
   };
 }
-
 function applyGeoFilter(filter, geoFilter) {
   if (!geoFilter) return false;
 
@@ -274,12 +256,42 @@ function applyGeoFilter(filter, geoFilter) {
 }
 
 function isValidCoords(c) {
-  return (
-    Array.isArray(c) &&
-    c.length === 2 &&
-    c.every((n) => Number.isFinite(Number(n))) &&
-    !(Number(c[0]) === 0 && Number(c[1]) === 0)
+  if (!Array.isArray(c) || c.length !== 2) return false;
+
+  const validNumbers = c.every((n) =>
+    (
+      typeof n === "number" ||
+      (typeof n === "string" && n.trim() !== "")
+    ) &&
+    Number.isFinite(Number(n))
   );
+
+  if (!validNumbers) return false;
+
+  const [lon, lat] = c.map(Number);
+
+  return (
+    lon >= -180 && lon <= 180 &&
+    lat >= -90 && lat <= 90 &&
+    !(lon === 0 && lat === 0)
+  );
+}
+
+function resolveGeoCoords(user, query = {}) {
+  const queryCoords = [
+    query.longitude,
+    query.latitude
+  ];
+
+  if (isValidCoords(queryCoords)) {
+    return queryCoords.map(Number);
+  }
+
+  const savedCoords = user?.location?.coordinates;
+
+  return isValidCoords(savedCoords)
+    ? savedCoords.map(Number)
+    : null;
 }
 
 function distanceBetween(myCoords, theirLocation) {
@@ -1139,7 +1151,7 @@ exports.getPotentialMatches = async (req, res) => {
       .limit(MAX_POTENTIAL_MATCHES)
       .lean();
 
-    const myCoords = user.location?.coordinates;
+    const myCoords = resolveGeoCoords(user, req.query);
 
     potentialMatches = potentialMatches.map((u) =>
       toPublicProfile(u, myCoords)
@@ -1224,7 +1236,7 @@ async function buildDiscoverBaseFilter(user, query) {
     99;
 
   const { minBirthDate, maxBirthDate } =
-  getBirthDateRange(min, max);
+    getBirthDateRange(min, max);
 
   const blockedIds =
     await getBlockedEitherWayIds(user);
@@ -1261,46 +1273,24 @@ async function buildDiscoverBaseFilter(user, query) {
     filter.gender = genderFilter;
   }
 
-  const hasQueryCoords =
-    query.latitude && query.longitude;
+  const savedDistance = Number(user.filters?.distance);
 
-  const hasUserCoords =
-    user.location?.coordinates &&
-    (
-      user.location.coordinates[0] !== 0 ||
-      user.location.coordinates[1] !== 0
-    );
+  const defaultDistanceKm =
+    Number.isFinite(savedDistance) && savedDistance > 0
+      ? savedDistance
+      : 50;
 
-  if (hasQueryCoords || hasUserCoords) {
-    const lat = hasQueryCoords
-      ? Number(query.latitude)
-      : user.location.coordinates[1];
-
-    const lon = hasQueryCoords
-      ? Number(query.longitude)
-      : user.location.coordinates[0];
-
-    const distanceKm =
-      Number(query.maxDistance) ||
-      user.filters?.distance ||
-      50;
-
-    if (
-      Number.isFinite(lat) &&
-      Number.isFinite(lon) &&
-      distanceKm < UNLIMITED_KM
-    ) {
-      applyGeoFilter(filter, {
-        $near: {
-          $geometry: {
-            type: "Point",
-            coordinates: [lon, lat],
-          },
-          $maxDistance: distanceKm * 1000,
-        },
-      });
-    }
-  }
+  applyGeoFilter(
+    filter,
+    buildGeoFilter(
+      user,
+      {
+        ...query,
+        maxDistance: query.maxDistance || defaultDistanceKm,
+      },
+      defaultDistanceKm
+    )
+  );
 
   return filter;
 }
@@ -1318,8 +1308,8 @@ exports.getDiscoverFeed = async (req, res) => {
     const now = Date.now();
 
     const myCoords =
-      user.location?.coordinates;
-
+  resolveGeoCoords(user, req.query);
+  
     const batchGeneratedAt =
       user.discoverBatchGeneratedAt
         ? user.discoverBatchGeneratedAt.getTime()
@@ -2750,10 +2740,10 @@ exports.getIncomingLikes = async (req, res) => {
           u._id.toString()
         );
 
-      return toPublicProfile(
-        u,
-        user.location?.coordinates
-      );
+     return toPublicProfile(
+  u,
+  resolveGeoCoords(user, req.query)
+);
     });
 
     return res.json({

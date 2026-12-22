@@ -1,12 +1,20 @@
 const crypto = require("crypto");
 const cloudinary = require("../config/cloudinaryConfig");
 const User = require("../models/User");
+
 const {
   revokeIfMainPhotoChanged,
 } = require("../services/verificationService");
 
-// Evidencija kandidata: samo upis u MongoDB,
-// bez fizickog brisanja.
+// Privremena dijagnostika.
+// Ukloniti nakon zavrsenog testiranja.
+const debug = (label, data) =>
+  console.log(label, data);
+
+// ==================================================
+// MEDIA CLEANUP QUEUE
+// ==================================================
+
 async function queueMediaCleanup(imageUrl, reason) {
   if (typeof imageUrl !== "string" || !imageUrl) {
     return;
@@ -19,27 +27,42 @@ async function queueMediaCleanup(imageUrl, reason) {
 
   const now = new Date();
 
-  await User.db.collection("mediaCleanupJobs").updateOne(
-    { _id: id },
-    {
-      $setOnInsert: {
-        imageUrl,
-        createdAt: now,
+  const result = await User.db
+    .collection("mediaCleanupJobs")
+    .updateOne(
+      { _id: id },
+      {
+        $setOnInsert: {
+          imageUrl,
+          createdAt: now,
+        },
+
+        $set: {
+          reason,
+          updatedAt: now,
+          status: "pending",
+        },
+
+        $max: {
+          notBefore: new Date(
+            now.getTime() + 24 * 60 * 60 * 1000
+          ),
+        },
       },
-      $set: {
-        reason,
-        updatedAt: now,
-        status: "pending",
-      },
-      $max: {
-        notBefore: new Date(
-          now.getTime() + 24 * 60 * 60 * 1000
-        ),
-      },
-    },
-    { upsert: true }
-  );
+      { upsert: true }
+    );
+
+  debug("[CLEANUP QUEUED]", {
+    database: User.db.name,
+    reason,
+    matched: result.matchedCount,
+    inserted: result.upsertedCount,
+  });
 }
+
+// ==================================================
+// UPLOAD PROFILE PICTURE
+// ==================================================
 
 exports.uploadProfilePicture = async (req, res) => {
   let uploadedUrl = null;
@@ -49,16 +72,37 @@ exports.uploadProfilePicture = async (req, res) => {
     const file = req.file;
     const userId = req.user.id;
 
+    const rawPosition = req.body?.position;
+
+    const position = Number.parseInt(
+      rawPosition,
+      10
+    );
+
+    // DIJAGNOSTIKA 1
+    debug("[UPLOAD TEST]", {
+      database: User.db.name,
+      position: Number.isInteger(position)
+        ? position
+        : null,
+      positionType: typeof rawPosition,
+      hasFile: !!file,
+    });
+
     if (!file) {
       return res.status(400).json({
         message: "No file uploaded",
       });
     }
 
-    // Provera naloga PRE uploada.
+    // Provera korisnika pre Cloudinary uploada.
     const user = await User.findById(userId);
 
     if (!user) {
+      debug("[UPLOAD USER NOT FOUND]", {
+        found: false,
+      });
+
       return res.status(404).json({
         message: "User not found",
       });
@@ -66,11 +110,6 @@ exports.uploadProfilePicture = async (req, res) => {
 
     const originalPictures = Array.from(
       user.profilePictures || []
-    );
-
-    const position = Number.parseInt(
-      req.body.position,
-      10
     );
 
     const replacing =
@@ -82,17 +121,33 @@ exports.uploadProfilePicture = async (req, res) => {
       ? originalPictures[position]
       : null;
 
-    const result = await new Promise((resolve, reject) => {
-      const stream = cloudinary.uploader.upload_stream(
-        {
-          folder: "profile_pictures",
-        },
-        (error, result) =>
-          error ? reject(error) : resolve(result)
-      );
-
-      stream.end(file.buffer);
+    // DIJAGNOSTIKA 2
+    debug("[REPLACEMENT TEST]", {
+      replacing,
+      hasPreviousPhoto: !!previousUrl,
+      picturesCount: originalPictures.length,
     });
+
+    // ==================================================
+    // CLOUDINARY UPLOAD
+    // ==================================================
+
+    const result = await new Promise(
+      (resolve, reject) => {
+        const stream =
+          cloudinary.uploader.upload_stream(
+            {
+              folder: "profile_pictures",
+            },
+            (error, result) =>
+              error
+                ? reject(error)
+                : resolve(result)
+          );
+
+        stream.end(file.buffer);
+      }
+    );
 
     uploadedUrl = result?.secure_url;
 
@@ -105,20 +160,29 @@ exports.uploadProfilePicture = async (req, res) => {
       );
     }
 
-    // Kandidat se pamti PRE zamene,
-    // kako referenca ne bi bila izgubljena.
-    // Ako save ne uspe, kasnija provera ga
-    // i dalje vidi kao aktivnu sliku.
-    if (previousUrl && previousUrl !== uploadedUrl) {
+    // DIJAGNOSTIKA 3
+    debug("[CLOUDINARY UPLOAD OK]", {
+      hasUrl: true,
+    });
+
+    // ==================================================
+    // EVIDENCIJA STARE FOTOGRAFIJE
+    // ==================================================
+
+    if (
+      previousUrl &&
+      previousUrl !== uploadedUrl
+    ) {
       await queueMediaCleanup(
         previousUrl,
         "profile_photo_replaced"
       );
     }
 
-    // Dodatni filter za save:
-    // ne prepisuj listu promenjenu drugim zahtevom.
-    // Zadrzavamo Mongoose save validaciju i middleware.
+    // ==================================================
+    // ZASTITA OD ISTOVREMENIH IZMENA
+    // ==================================================
+
     const picturesFilter = originalPictures.length
       ? {
           profilePictures: originalPictures,
@@ -126,7 +190,11 @@ exports.uploadProfilePicture = async (req, res) => {
       : {
           $or: [
             { profilePictures: [] },
-            { profilePictures: { $exists: false } },
+            {
+              profilePictures: {
+                $exists: false,
+              },
+            },
             { profilePictures: null },
           ],
         };
@@ -138,13 +206,19 @@ exports.uploadProfilePicture = async (req, res) => {
       ],
     };
 
+    // ==================================================
+    // ZAMENA ILI DODAVANJE FOTOGRAFIJE
+    // ==================================================
+
     if (replacing) {
       user.profilePictures.set(
         position,
         uploadedUrl
       );
     } else {
-      user.profilePictures.push(uploadedUrl);
+      user.profilePictures.push(
+        uploadedUrl
+      );
     }
 
     user.avatar =
@@ -154,9 +228,18 @@ exports.uploadProfilePicture = async (req, res) => {
 
     profileSaved = true;
 
-    // $where je potreban samo za ovaj save,
-    // ne i za verifikaciju.
     user.$where = undefined;
+
+    // DIJAGNOSTIKA 4
+    debug("[PROFILE SAVE OK]", {
+      picturesCount:
+        user.profilePictures.length,
+      replacing,
+    });
+
+    // ==================================================
+    // PROVERA VERIFIKACIONOG BEDZA
+    // ==================================================
 
     let verificationRevoked = false;
 
@@ -176,6 +259,10 @@ exports.uploadProfilePicture = async (req, res) => {
       );
     }
 
+    // ==================================================
+    // USPESAN ODGOVOR
+    // ==================================================
+
     return res.status(200).json({
       message: "Image uploaded successfully",
       imageUrl: uploadedUrl,
@@ -183,16 +270,25 @@ exports.uploadProfilePicture = async (req, res) => {
     });
 
   } catch (error) {
-    // MongoDB timeout ne dokazuje da save
-    // nije izvrsen.
-    // Zato se nova slika evidentira,
-    // a ne brise automatski.
+
+    console.error("[UPLOAD ERROR]", {
+      name: error?.name,
+      code: error?.code,
+      hasUploadedUrl: !!uploadedUrl,
+      profileSaved,
+    });
+
+    // Nepotvrdjen upis ne znaci da slika
+    // nije sacuvana u bazi.
+    // Zato je samo evidentiramo za proveru.
+
     if (uploadedUrl && !profileSaved) {
       try {
         await queueMediaCleanup(
           uploadedUrl,
           "profile_upload_unconfirmed"
         );
+
       } catch (cleanupError) {
         console.error(
           "[UPLOAD] cleanup queue failed:",
@@ -210,11 +306,6 @@ exports.uploadProfilePicture = async (req, res) => {
           "Profile photos changed. Please try again.",
       });
     }
-
-    console.error(
-      "Error uploading profile picture:",
-      error.name
-    );
 
     return res.status(500).json({
       message: "Internal server error",

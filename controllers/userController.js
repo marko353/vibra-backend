@@ -359,6 +359,7 @@ function toPublicProfile(doc, myCoords) {
 }
 
 // ================= FINALIZE MATCH =================
+// ================= FINALIZE MATCH =================
 
 async function finalizeMatch(userId, targetId) {
   const userIsFirst =
@@ -387,26 +388,64 @@ async function finalizeMatch(userId, targetId) {
     }),
   });
 
-  const first = await User.updateOne(
-    {
-      _id: firstId,
-      matches: { $ne: secondId },
-    },
-    buildUpdate(secondId, userIsFirst)
-  );
+  const session = await mongoose.startSession();
 
-  if (first.modifiedCount === 0) {
-    return false;
+  let won = false;
+
+  try {
+    await session.withTransaction(async () => {
+      won = false;
+
+      const first = await User.updateOne(
+        {
+          _id: firstId,
+          matches: { $ne: secondId },
+        },
+        buildUpdate(secondId, userIsFirst),
+        { session }
+      );
+
+      // Match je možda već kreiran drugim zahtevom.
+      if (first.modifiedCount === 0) {
+        const firstMatched = await User.exists({
+          _id: firstId,
+          matches: secondId,
+        }).session(session);
+
+        const secondMatched = await User.exists({
+          _id: secondId,
+          matches: firstId,
+        }).session(session);
+
+        if (!firstMatched || !secondMatched) {
+          throw new Error(
+            "Match state is inconsistent"
+          );
+        }
+
+        return;
+      }
+
+      const second = await User.updateOne(
+        { _id: secondId },
+        buildUpdate(firstId, !userIsFirst),
+        { session }
+      );
+
+      if (second.matchedCount !== 1) {
+        throw new Error(
+          "Match participant not found"
+        );
+      }
+
+      won = true;
+    });
+
+    return won;
+  } finally {
+    await session.endSession();
   }
-
-  await User.updateOne(
-    { _id: secondId },
-    buildUpdate(firstId, !userIsFirst)
-  );
-
-  return true;
 }
-
 // ================= LOGIN =================
 
 exports.login = async (req, res) => {

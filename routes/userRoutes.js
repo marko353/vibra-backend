@@ -22,7 +22,6 @@ const {
   markAsRead,
   saveUserFilters,
   getUserFilters,
-  createMatchAndNotify,
   blockUser,
   unblockUser,
   getBlockedUsers,
@@ -62,7 +61,6 @@ router.post('/login', (req, res, next) => {
 
 /* ===================== REVENUECAT WEBHOOK ===================== */
 
-
 router.post(
   '/revenuecat-webhook',
   (req, res, next) => {
@@ -84,8 +82,8 @@ router.post('/save-fcm-token', authMiddleware, async (req, res) => {
       });
     }
 
-    // FCM token pripada UREĐAJU, ne korisniku. Skidamo ga sa svih drugih
-    // naloga, da push za jednog korisnika ne stigne na telefon drugog.
+    // FCM token pripada UREĐAJU, ne korisniku.
+    // Skidamo ga sa svih drugih naloga.
     await User.updateMany(
       { fcmToken, _id: { $ne: req.user.id } },
       { $unset: { fcmToken: "" } }
@@ -121,11 +119,18 @@ router.post('/save-fcm-token', authMiddleware, async (req, res) => {
 /* ===================== DELETE FCM TOKEN (logout) ===================== */
 router.delete('/fcm-token', authMiddleware, async (req, res) => {
   try {
-    await User.findByIdAndUpdate(req.user.id, { $unset: { fcmToken: "" } });
+    await User.findByIdAndUpdate(
+      req.user.id,
+      { $unset: { fcmToken: "" } }
+    );
+
     res.json({ success: true });
   } catch (error) {
     console.error('❌ DELETE FCM TOKEN ERROR:', error);
-    res.status(500).json({ success: false, message: 'Server error' });
+    res.status(500).json({
+      success: false,
+      message: 'Server error'
+    });
   }
 });
 
@@ -150,8 +155,9 @@ router.post(
     }
 
     try {
-      // Moderacija pre Cloudinary-ja: odbijena slika nikad ne napusti server.
-      // 422 = odbijeno, 503 = provera nedostupna (aplikacija prikazuje Toast).
+      // Moderacija pre Cloudinary-ja:
+      // odbijena slika nikad ne napusti server.
+      // 422 = odbijeno, 503 = provera nedostupna.
       try {
         const { ok, reasons } = await moderateImage(
           req.file.buffer,
@@ -160,14 +166,27 @@ router.post(
         );
 
         if (!ok) {
-          console.warn(`[MODERATION] Slika odbijena (user ${req.user.id}):`, reasons);
-          return res.status(422).json(rejectionPayload('image', reasons));
+          console.warn(
+            `[MODERATION] Slika odbijena (user ${req.user.id}):`,
+            reasons
+          );
+
+          return res.status(422).json(
+            rejectionPayload('image', reasons)
+          );
         }
       } catch (err) {
         if (err instanceof ModerationUnavailableError) {
-          console.error('[MODERATION] Sightengine nedostupan:', err.message);
-          return res.status(503).json(unavailablePayload('image'));
+          console.error(
+            '[MODERATION] Sightengine nedostupan:',
+            err.message
+          );
+
+          return res.status(503).json(
+            unavailablePayload('image')
+          );
         }
+
         throw err;
       }
 
@@ -244,23 +263,38 @@ router.delete(
 /* ===================== LOCATION ===================== */
 router.patch('/update-location', authMiddleware, async (req, res) => {
   try {
-    const { latitude, longitude, locationCity, showLocation } = req.body;
+    const {
+      latitude,
+      longitude,
+      locationCity,
+      showLocation
+    } = req.body;
 
     const lat = Number(latitude);
     const lon = Number(longitude);
+
     const hasCoords =
-      Number.isFinite(lat) && Number.isFinite(lon) && !(lat === 0 && lon === 0);
+      Number.isFinite(lat) &&
+      Number.isFinite(lon) &&
+      !(lat === 0 && lon === 0);
 
-    const update = { showLocation: !!showLocation };
+    const update = {
+      showLocation: !!showLocation
+    };
 
-    // Koordinate se čuvaju uvek (trebaju za distancu), a showLocation samo
-    // određuje da li se grad prikazuje drugima. GeoJSON: [longitude, latitude].
+    // Koordinate se čuvaju uvek zbog distance.
+    // showLocation određuje da li se grad prikazuje drugima.
     if (hasCoords) {
-      update.location = { type: 'Point', coordinates: [lon, lat] };
+      update.location = {
+        type: 'Point',
+        coordinates: [lon, lat]
+      };
     }
+
     if (showLocation && locationCity) {
       update.locationCity = locationCity;
     }
+
     if (!showLocation) {
       update.locationCity = null;
     }
@@ -282,9 +316,13 @@ router.patch('/update-location', authMiddleware, async (req, res) => {
       locationCity: user.locationCity,
       showLocation: user.showLocation
     });
+
   } catch (error) {
     console.error('[UPDATE LOCATION] Error:', error);
-    res.status(500).json({ message: 'Server error' });
+
+    res.status(500).json({
+      message: 'Server error'
+    });
   }
 });
 
@@ -310,11 +348,24 @@ router.put(
 );
 
 /* ===================== SWIPE ===================== */
-router.post('/swipe', authMiddleware, swipeAction);
-router.post('/swipe/undo', authMiddleware, undoSwipe);
+router.post(
+  '/swipe',
+  authMiddleware,
+  swipeAction
+);
+
+router.post(
+  '/swipe/undo',
+  authMiddleware,
+  undoSwipe
+);
 
 /* ===================== MESSAGES ===================== */
-router.post('/message', authMiddleware, postMessage);
+router.post(
+  '/message',
+  authMiddleware,
+  postMessage
+);
 
 router.get(
   '/chat/:chatId/messages',
@@ -354,37 +405,43 @@ router.delete(
   unmatchUser
 );
 
-/* ===================== MATCH NOTIFICATION ===================== */
-router.post('/match-notify', authMiddleware, async (req, res) => {
-  const { userId2 } = req.body;
-  const userId1 = req.user.id;
-
-  try {
-    await createMatchAndNotify(userId1, userId2);
-
-    res.status(200).json({
-      message: 'Match created and notifications sent'
-    });
-
-  } catch (error) {
-    console.error('Error creating match:', error);
-
-    res.status(500).json({
-      error: 'Failed to create match'
-    });
-  }
-});
-
 /* ===================== BLOCK / UNBLOCK / REPORT ===================== */
-router.get('/blocked', authMiddleware, getBlockedUsers);
-router.post('/block/:userId', authMiddleware, blockUser);
-router.delete('/block/:userId', authMiddleware, unblockUser);
-router.post('/report/:userId', authMiddleware, reportUser);
+router.get(
+  '/blocked',
+  authMiddleware,
+  getBlockedUsers
+);
+
+router.post(
+  '/block/:userId',
+  authMiddleware,
+  blockUser
+);
+
+router.delete(
+  '/block/:userId',
+  authMiddleware,
+  unblockUser
+);
+
+router.post(
+  '/report/:userId',
+  authMiddleware,
+  reportUser
+);
 
 /* ===================== USERS & PROFILE ===================== */
-router.get('/all-users', authMiddleware, getAllUsers);
+router.get(
+  '/all-users',
+  authMiddleware,
+  getAllUsers
+);
 
-router.get('/profile', authMiddleware, getProfile);
+router.get(
+  '/profile',
+  authMiddleware,
+  getProfile
+);
 
 /* ===================== UPDATE PROFILE ===================== */
 router.put(
@@ -399,14 +456,44 @@ router.delete(
   authMiddleware,
   deleteAccount
 );
-/*=================== phone Login ===================== */
-router.get("/phone", authMiddleware, phoneController.getPhoneStatus);
-router.post("/phone/send-code", authMiddleware, phoneController.sendAddPhoneCode);
-router.post("/phone/verify", authMiddleware, phoneController.verifyAddPhone);
-router.delete("/phone", authMiddleware, phoneController.removePhone);
 
-router.post('/sync-premium', authMiddleware, syncPremium);
+/* ===================== PHONE LOGIN ===================== */
+router.get(
+  "/phone",
+  authMiddleware,
+  phoneController.getPhoneStatus
+);
+
+router.post(
+  "/phone/send-code",
+  authMiddleware,
+  phoneController.sendAddPhoneCode
+);
+
+router.post(
+  "/phone/verify",
+  authMiddleware,
+  phoneController.verifyAddPhone
+);
+
+router.delete(
+  "/phone",
+  authMiddleware,
+  phoneController.removePhone
+);
+
+/* ===================== PREMIUM ===================== */
+router.post(
+  '/sync-premium',
+  authMiddleware,
+  syncPremium
+);
+
 /* ⚠️ DINAMIČKA RUTA UVEK NA KRAJU */
-router.get('/:userId', authMiddleware, getProfileById);
+router.get(
+  '/:userId',
+  authMiddleware,
+  getProfileById
+);
 
 module.exports = router;

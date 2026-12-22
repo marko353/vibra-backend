@@ -2441,12 +2441,19 @@ exports.postMessage = async (req, res) => {
         User.findById(targetRecipientId),
       ]);
 
-    if (!sender || !receiver) {
-      return res.status(404).json({
-        message:
-          "Korisnik nije pronađen.",
-      });
-    }
+   if (!sender || !receiver) {
+  return res.status(404).json({
+    message: "Korisnik nije pronađen.",
+  });
+}
+
+// Sprečava slanje poruke samom sebi.
+if (sender._id.equals(receiver._id)) {
+  return res.status(400).json({
+    code: "INVALID_RECEIVER",
+    message: "Nevalidan primalac.",
+  });
+}
 
     const blocked =
       (sender.blockedUsers || []).some((id) =>

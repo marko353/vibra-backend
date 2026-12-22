@@ -1,5 +1,7 @@
 const crypto = require("crypto");
+
 const cloudinary = require("../config/cloudinaryConfig");
+
 const User = require("../models/User");
 
 const {
@@ -45,7 +47,8 @@ async function queueMediaCleanup(imageUrl, reason) {
 
         $max: {
           notBefore: new Date(
-            now.getTime() + 24 * 60 * 60 * 1000
+            now.getTime() +
+            24 * 60 * 60 * 1000
           ),
         },
       },
@@ -95,7 +98,7 @@ exports.uploadProfilePicture = async (req, res) => {
       });
     }
 
-    // Provera korisnika pre Cloudinary uploada.
+    // Provera naloga PRE uploada.
     const user = await User.findById(userId);
 
     if (!user) {
@@ -280,7 +283,8 @@ exports.uploadProfilePicture = async (req, res) => {
 
     // Nepotvrdjen upis ne znaci da slika
     // nije sacuvana u bazi.
-    // Zato je samo evidentiramo za proveru.
+    // Evidentiramo je za naknadnu proveru,
+    // bez automatskog brisanja.
 
     if (uploadedUrl && !profileSaved) {
       try {

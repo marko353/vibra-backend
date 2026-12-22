@@ -1,7 +1,7 @@
 // routes/userRoutes.js
+
 const express = require('express');
 const multer = require('multer');
-const cloudinary = require('../config/cloudinaryConfig');
 const authMiddleware = require("../middleware/authMiddleware");
 
 const {
@@ -31,8 +31,18 @@ const {
   undoSwipe,
 } = require('../controllers/userController');
 
-const { revenueCatWebhook } = require('../controllers/revenueCatWebhook');
-const { syncPremium } = require('../controllers/syncPremium');
+const {
+  uploadProfilePicture,
+} = require('../controllers/uploadController');
+
+const {
+  revenueCatWebhook,
+} = require('../controllers/revenueCatWebhook');
+
+const {
+  syncPremium,
+} = require('../controllers/syncPremium');
+
 const phoneController = require("../controllers/phoneController");
 
 // Moderacija sadržaja (Sightengine)
@@ -50,10 +60,12 @@ const storage = multer.memoryStorage();
 const upload = multer({ storage });
 
 /* ===================== TRAJNI FILTERI ===================== */
+
 router.patch('/filters', authMiddleware, saveUserFilters);
 router.get('/filters', authMiddleware, getUserFilters);
 
 /* ===================== LOGIN ===================== */
+
 router.post('/login', (req, res, next) => {
   console.log('[Ruta] POST /api/user/login');
   next();
@@ -64,13 +76,16 @@ router.post('/login', (req, res, next) => {
 router.post(
   '/revenuecat-webhook',
   (req, res, next) => {
-    console.log(`[Ruta] POST /api/user/revenuecat-webhook (od ${req.ip})`);
+    console.log(
+      `[Ruta] POST /api/user/revenuecat-webhook (od ${req.ip})`
+    );
     next();
   },
   revenueCatWebhook
 );
 
 /* ===================== SAVE FCM TOKEN ===================== */
+
 router.post('/save-fcm-token', authMiddleware, async (req, res) => {
   try {
     const { fcmToken } = req.body;
@@ -117,6 +132,7 @@ router.post('/save-fcm-token', authMiddleware, async (req, res) => {
 });
 
 /* ===================== DELETE FCM TOKEN (logout) ===================== */
+
 router.delete('/fcm-token', authMiddleware, async (req, res) => {
   try {
     await User.findByIdAndUpdate(
@@ -124,9 +140,13 @@ router.delete('/fcm-token', authMiddleware, async (req, res) => {
       { $unset: { fcmToken: "" } }
     );
 
-    res.json({ success: true });
+    res.json({
+      success: true
+    });
+
   } catch (error) {
     console.error('❌ DELETE FCM TOKEN ERROR:', error);
+
     res.status(500).json({
       success: false,
       message: 'Server error'
@@ -135,111 +155,93 @@ router.delete('/fcm-token', authMiddleware, async (req, res) => {
 });
 
 /* ===================== UPLOAD PROFILE PICTURE ===================== */
+
 router.post(
   '/upload-profile-picture',
   authMiddleware,
   upload.single('profilePicture'),
-  async (req, res) => {
+
+  async (req, res, next) => {
     if (!req.file) {
       return res.status(400).json({
         message: "Nema slike za upload"
       });
     }
 
-    const position = Number(req.body.position);
+    const rawPosition = req.body?.position;
+    const position = Number(rawPosition);
 
-    if (Number.isNaN(position) || position < 0 || position > 8) {
+    if (
+      (
+        typeof rawPosition !== 'string' &&
+        typeof rawPosition !== 'number'
+      ) ||
+      String(rawPosition).trim() === '' ||
+      !Number.isInteger(position) ||
+      position < 0 ||
+      position > 8
+    ) {
       return res.status(400).json({
         message: "Pozicija slike nije validna"
       });
     }
 
+    req.body.position = position;
+
     try {
-      // Moderacija pre Cloudinary-ja:
-      // odbijena slika nikad ne napusti server.
-      // 422 = odbijeno, 503 = provera nedostupna.
-      try {
-        const { ok, reasons } = await moderateImage(
-          req.file.buffer,
-          req.file.originalname,
-          req.file.mimetype
+      // Moderacija PRE Cloudinary uploada.
+      const { ok, reasons } = await moderateImage(
+        req.file.buffer,
+        req.file.originalname,
+        req.file.mimetype
+      );
+
+      if (!ok) {
+        console.warn(
+          '[MODERATION] Slika odbijena.'
         );
 
-        if (!ok) {
-          console.warn(
-            `[MODERATION] Slika odbijena (user ${req.user.id}):`,
-            reasons
-          );
-
-          return res.status(422).json(
-            rejectionPayload('image', reasons)
-          );
-        }
-      } catch (err) {
-        if (err instanceof ModerationUnavailableError) {
-          console.error(
-            '[MODERATION] Sightengine nedostupan:',
-            err.message
-          );
-
-          return res.status(503).json(
-            unavailablePayload('image')
-          );
-        }
-
-        throw err;
-      }
-
-      const result = await new Promise((resolve, reject) => {
-        const stream = cloudinary.uploader.upload_stream(
-          { folder: "profile_pictures" },
-          (error, result) => (
-            error ? reject(error) : resolve(result)
-          )
+        return res.status(422).json(
+          rejectionPayload('image', reasons)
         );
-
-        stream.end(req.file.buffer);
-      });
-
-      const user = await User.findById(req.user.id);
-
-      if (!user) {
-        return res.status(404).json({
-          message: "Korisnik nije pronađen"
-        });
       }
 
-      const pictures = [...user.profilePictures];
+      console.log(
+        '[MODERATION] Slika odobrena.'
+      );
 
-      while (pictures.length < position + 1) {
-        pictures.push(null);
-      }
-
-      pictures[position] = result.secure_url;
-
-      user.profilePictures = pictures.filter(Boolean);
-
-      if (!user.avatar) {
-        user.avatar = result.secure_url;
-      }
-
-      await user.save();
-
-      res.status(200).json({
-        imageUrl: result.secure_url
-      });
+      return next();
 
     } catch (err) {
-      console.error('[UPLOAD ERROR]', err);
+      if (
+        err instanceof ModerationUnavailableError
+      ) {
+        console.error(
+          '[MODERATION] Sightengine nedostupan.'
+        );
 
-      res.status(500).json({
+        return res.status(503).json(
+          unavailablePayload('image')
+        );
+      }
+
+      console.error(
+        '[UPLOAD MODERATION ERROR]',
+        err.name
+      );
+
+      return res.status(500).json({
         message: 'Greška prilikom uploada slike'
       });
     }
-  }
+  },
+
+  // Centralizovani upload kontroler.
+  uploadProfilePicture
 );
 
 /* ===================== PROFILE PICTURES ===================== */
+
 router.get('/profile-pictures', authMiddleware, async (req, res) => {
   const user = await User.findById(req.user.id);
 
@@ -261,6 +263,7 @@ router.delete(
 );
 
 /* ===================== LOCATION ===================== */
+
 router.patch('/update-location', authMiddleware, async (req, res) => {
   try {
     const {
@@ -318,7 +321,10 @@ router.patch('/update-location', authMiddleware, async (req, res) => {
     });
 
   } catch (error) {
-    console.error('[UPDATE LOCATION] Error:', error);
+    console.error(
+      '[UPDATE LOCATION] Error:',
+      error
+    );
 
     res.status(500).json({
       message: 'Server error'
@@ -327,6 +333,7 @@ router.patch('/update-location', authMiddleware, async (req, res) => {
 });
 
 /* ===================== POTENTIAL MATCHES ===================== */
+
 router.get(
   '/potential-matches',
   authMiddleware,
@@ -334,6 +341,7 @@ router.get(
 );
 
 /* ===================== DISCOVER TAB ===================== */
+
 router.get(
   '/discover',
   authMiddleware,
@@ -341,6 +349,7 @@ router.get(
 );
 
 /* ===================== REORDER PROFILE PICTURES ===================== */
+
 router.put(
   '/reorder-profile-pictures',
   authMiddleware,
@@ -348,6 +357,7 @@ router.put(
 );
 
 /* ===================== SWIPE ===================== */
+
 router.post(
   '/swipe',
   authMiddleware,
@@ -361,6 +371,7 @@ router.post(
 );
 
 /* ===================== MESSAGES ===================== */
+
 router.post(
   '/message',
   authMiddleware,
@@ -386,6 +397,7 @@ router.post(
 );
 
 /* ===================== INCOMING LIKES ===================== */
+
 router.get(
   '/incoming-likes',
   authMiddleware,
@@ -393,6 +405,7 @@ router.get(
 );
 
 /* ===================== MATCHES & UNMATCH ===================== */
+
 router.get(
   '/my-matches',
   authMiddleware,
@@ -406,6 +419,7 @@ router.delete(
 );
 
 /* ===================== BLOCK / UNBLOCK / REPORT ===================== */
+
 router.get(
   '/blocked',
   authMiddleware,
@@ -431,6 +445,7 @@ router.post(
 );
 
 /* ===================== USERS & PROFILE ===================== */
+
 router.get(
   '/all-users',
   authMiddleware,
@@ -444,6 +459,7 @@ router.get(
 );
 
 /* ===================== UPDATE PROFILE ===================== */
+
 router.put(
   '/update-profile',
   authMiddleware,
@@ -451,6 +467,7 @@ router.put(
 );
 
 /* ===================== DELETE ACCOUNT ===================== */
+
 router.delete(
   '/delete-account',
   authMiddleware,
@@ -458,6 +475,7 @@ router.delete(
 );
 
 /* ===================== PHONE LOGIN ===================== */
+
 router.get(
   "/phone",
   authMiddleware,
@@ -483,6 +501,7 @@ router.delete(
 );
 
 /* ===================== PREMIUM ===================== */
+
 router.post(
   '/sync-premium',
   authMiddleware,
@@ -490,6 +509,7 @@ router.post(
 );
 
 /* ⚠️ DINAMIČKA RUTA UVEK NA KRAJU */
+
 router.get(
   '/:userId',
   authMiddleware,

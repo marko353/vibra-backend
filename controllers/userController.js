@@ -3559,15 +3559,47 @@ exports.deleteAccount = async (req, res) => {
       req.user._id ||
       req.user.userId;
 
-    const exists = await User.exists({
-      _id: userId,
-    });
+    const user = await User.findById(userId)
+      .select("profilePictures avatar")
+      .lean();
 
-    if (!exists) {
+    if (!user) {
       return res.status(404).json({
         message: "User not found",
       });
     }
+
+    // ========== CLOUDINARY CLEANUP ==========
+
+    const photoUrls = [
+      ...new Set(
+        [
+          ...(user.profilePictures || []),
+          user.avatar,
+        ].filter(
+          (url) =>
+            typeof url === "string" &&
+            url.trim().length > 0
+        )
+      ),
+    ];
+
+    console.log("[DELETE ACCOUNT CLEANUP]", {
+      database: User.db.name,
+      photosCount: photoUrls.length,
+    });
+
+    // Evidentiraj fotografije pre brisanja naloga.
+    // Cloudinary fajlovi se jos ne brisu.
+
+    for (const imageUrl of photoUrls) {
+      await queueProfilePhotoCleanup(
+        imageUrl,
+        "account_deleted"
+      );
+    }
+
+    // ========== CONVERSATIONS ==========
 
     const conversations =
       await Conversation.find({
@@ -3580,6 +3612,7 @@ exports.deleteAccount = async (req, res) => {
       conversations.map((c) => c._id);
 
     // Brisanje konverzacija i poruka.
+
     await Message.deleteMany({
       $or: [
         {
@@ -3629,7 +3662,8 @@ exports.deleteAccount = async (req, res) => {
       }
     });
 
-    // Uklanjanje ID-ja iz tuđih lista.
+    // ========== USER REFERENCES ==========
+
     await User.updateMany(
       {
         $or: [
@@ -3668,8 +3702,8 @@ exports.deleteAccount = async (req, res) => {
       }
     );
 
-    // Čišćenje starih Match zapisa.
-    // Model Match ostaje zbog brisanja naloga.
+    // ========== LEGACY MATCHES ==========
+
     await Match.deleteMany({
       $or: [
         { user1: userId },
@@ -3677,16 +3711,24 @@ exports.deleteAccount = async (req, res) => {
       ],
     });
 
+    // ========== VERIFICATION ==========
+
     await VerificationAttempt.deleteMany({
       userId,
     });
 
+    // ========== DELETE USER ==========
+
     await User.findByIdAndDelete(userId);
 
-    return res.status(200).json({
-      message:
-        "Account deleted successfully.",
+    console.log("[DELETE ACCOUNT OK]", {
+      photosQueued: photoUrls.length,
     });
+
+    return res.status(200).json({
+      message: "Account deleted successfully.",
+    });
+
   } catch (error) {
     console.error(
       "Delete account error:",

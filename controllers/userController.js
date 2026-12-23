@@ -1004,14 +1004,49 @@ exports.updateProfile = async (req, res) => {
 
 // ================= DELETE PROFILE PICTURE =================
 
+// Evidencija fotografija za naknadno ciscenje.
+// Fajl se ovde NE brise sa Cloudinary-ja.
+
+async function queueProfilePhotoCleanup(imageUrl, reason) {
+  const id = require("crypto")
+    .createHash("sha256")
+    .update(imageUrl)
+    .digest("hex");
+
+  const now = new Date();
+
+  const result = await User.db.collection("mediaCleanupJobs").updateOne(
+    { _id: id },
+    {
+      $setOnInsert: {
+        imageUrl,
+        createdAt: now,
+      },
+      $set: {
+        reason,
+        updatedAt: now,
+        status: "pending",
+      },
+      $max: {
+        notBefore: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      },
+    },
+    { upsert: true }
+  );
+
+  console.log("[CLEANUP QUEUED]", {
+    database: User.db.name,
+    reason,
+    matched: result.matchedCount,
+    inserted: result.upsertedCount,
+  });
+}
+
 exports.deleteProfilePicture = async (req, res) => {
   try {
-    const { imageUrl } = req.body;
+    const { imageUrl } = req.body || {};
 
-    if (
-      typeof imageUrl !== "string" ||
-      !imageUrl
-    ) {
+    if (typeof imageUrl !== "string" || !imageUrl) {
       return res.status(400).json({
         message: "Nevalidna slika",
       });
@@ -1025,44 +1060,88 @@ exports.deleteProfilePicture = async (req, res) => {
       });
     }
 
-    const pictures = (
-      user.profilePictures || []
-    ).filter((pic) => pic !== imageUrl);
+    const originalPictures = Array.from(user.profilePictures || []);
+    const ownsPhoto = originalPictures.includes(imageUrl);
+
+    console.log("[DELETE PHOTO TEST]", {
+      database: User.db.name,
+      ownsPhoto,
+      picturesCount: originalPictures.length,
+    });
+
+    // Ne diraj tudje ili vec uklonjene slike.
+    if (!ownsPhoto) {
+      return res.status(200).json({
+        message: "Image deleted",
+        verificationRevoked: false,
+      });
+    }
+
+    // Evidentiraj kandidata pre uklanjanja reference.
+    await queueProfilePhotoCleanup(
+      imageUrl,
+      "profile_photo_deleted"
+    );
+
+    const pictures = originalPictures.filter(
+      (pic) => pic !== imageUrl
+    );
+
+    // Ne prepisuj listu koja je u medjuvremenu promenjena.
+    user.$where = {
+      $and: [
+        user.$where || {},
+        { profilePictures: originalPictures },
+      ],
+    };
 
     user.profilePictures = pictures;
     user.avatar = pictures[0] || null;
 
     await user.save();
+    user.$where = undefined;
+
+    console.log("[DELETE PHOTO SAVE OK]", {
+      picturesCount: pictures.length,
+    });
 
     let verificationRevoked = false;
 
     await safely("photo binding", async () => {
-      const result =
-        await handleProfilePhotoDeleted({
-          user,
-          deletedPhotoId: imageUrl,
-          io: global.io,
-        });
+      const result = await handleProfilePhotoDeleted({
+        user,
+        deletedPhotoId: imageUrl,
+        io: global.io,
+      });
 
       verificationRevoked = result.revoked;
     });
 
-    res.status(200).json({
+    return res.status(200).json({
       message: "Image deleted",
       verificationRevoked,
     });
+
   } catch (error) {
     console.error(
       "[Controller] DELETE PROFILE PICTURE - Error:",
-      error
+      error.name
     );
 
-    res.status(500).json({
+    if (
+      error.name === "VersionError" ||
+      error.name === "DocumentNotFoundError"
+    ) {
+      return res.status(409).json({
+        message: "Profile photos changed. Please try again.",
+      });
+    }
+
+    return res.status(500).json({
       message: "Server error",
     });
   }
 };
-
 // ================= REORDER PROFILE PICTURES =================
 
 exports.reorderProfilePictures = async (req, res) => {

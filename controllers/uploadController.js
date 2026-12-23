@@ -1,4 +1,6 @@
-const crypto = require("crypto");
+const {
+  queueMediaCleanup,
+} = require("../services/mediaCleanupService");
 
 const cloudinary = require("../config/cloudinaryConfig");
 
@@ -17,51 +19,7 @@ const debug = (label, data) =>
 // MEDIA CLEANUP QUEUE
 // ==================================================
 
-async function queueMediaCleanup(imageUrl, reason) {
-  if (typeof imageUrl !== "string" || !imageUrl) {
-    return;
-  }
 
-  const id = crypto
-    .createHash("sha256")
-    .update(imageUrl)
-    .digest("hex");
-
-  const now = new Date();
-
-  const result = await User.db
-    .collection("mediaCleanupJobs")
-    .updateOne(
-      { _id: id },
-      {
-        $setOnInsert: {
-          imageUrl,
-          createdAt: now,
-        },
-
-        $set: {
-          reason,
-          updatedAt: now,
-          status: "pending",
-        },
-
-        $max: {
-          notBefore: new Date(
-            now.getTime() +
-            24 * 60 * 60 * 1000
-          ),
-        },
-      },
-      { upsert: true }
-    );
-
-  debug("[CLEANUP QUEUED]", {
-    database: User.db.name,
-    reason,
-    matched: result.matchedCount,
-    inserted: result.upsertedCount,
-  });
-}
 
 // ==================================================
 // UPLOAD PROFILE PICTURE

@@ -15,6 +15,9 @@ const {
   refundSuperLike,
   isPremiumActive,
 } = require("../utils/superLikes");
+const {
+  queueMediaCleanup: queueProfilePhotoCleanup,
+} = require("../services/mediaCleanupService");
 const { sendReportEmail } = require("../utils/sendReportEmail");
 const mongoose = require("mongoose");
 const {
@@ -1007,40 +1010,7 @@ exports.updateProfile = async (req, res) => {
 // Evidencija fotografija za naknadno ciscenje.
 // Fajl se ovde NE brise sa Cloudinary-ja.
 
-async function queueProfilePhotoCleanup(imageUrl, reason) {
-  const id = require("crypto")
-    .createHash("sha256")
-    .update(imageUrl)
-    .digest("hex");
 
-  const now = new Date();
-
-  const result = await User.db.collection("mediaCleanupJobs").updateOne(
-    { _id: id },
-    {
-      $setOnInsert: {
-        imageUrl,
-        createdAt: now,
-      },
-      $set: {
-        reason,
-        updatedAt: now,
-        status: "pending",
-      },
-      $max: {
-        notBefore: new Date(now.getTime() + 24 * 60 * 60 * 1000),
-      },
-    },
-    { upsert: true }
-  );
-
-  console.log("[CLEANUP QUEUED]", {
-    database: User.db.name,
-    reason,
-    matched: result.matchedCount,
-    inserted: result.upsertedCount,
-  });
-}
 
 exports.deleteProfilePicture = async (req, res) => {
   try {
@@ -1181,10 +1151,24 @@ exports.reorderProfilePictures = async (req, res) => {
       });
     }
 
-    user.profilePictures = pictures;
-    user.avatar = pictures[0] || null;
+    const originalPictures = Array.from(
+  user.profilePictures || []
+);
 
-    await user.save();
+user.$where = {
+  $and: [
+    user.$where || {},
+    { profilePictures: originalPictures },
+  ],
+};
+
+user.profilePictures = pictures;
+user.avatar = pictures[0] || null;
+
+await user.save();
+
+user.$where = undefined;
+
 
     let verificationRevoked = false;
 
@@ -1208,6 +1192,14 @@ exports.reorderProfilePictures = async (req, res) => {
       "[REORDER PROFILE PICTURES ERROR]",
       error
     );
+    if (
+  error.name === "VersionError" ||
+  error.name === "DocumentNotFoundError"
+) {
+  return res.status(409).json({
+    message: "Profile photos changed. Please try again.",
+  });
+}
 
     return res.status(500).json({
       message: "Greška pri promeni redosleda slika",

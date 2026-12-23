@@ -3732,3 +3732,21 @@ exports.deleteAccount = async (req, res) => {
     });
   }
 };
+const {
+  guardMediaController,
+} = require("../services/mediaWriteGate");
+
+exports.deleteProfilePicture =
+  guardMediaController(
+    exports.deleteProfilePicture
+  );
+
+exports.reorderProfilePictures =
+  guardMediaController(
+    exports.reorderProfilePictures
+  );
+
+exports.deleteAccount =
+  guardMediaController(
+    exports.deleteAccount
+  );

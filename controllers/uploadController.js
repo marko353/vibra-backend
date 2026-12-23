@@ -274,3 +274,11 @@ exports.uploadProfilePicture = async (req, res) => {
     });
   }
 };
+const {
+  guardMediaController,
+} = require("../services/mediaWriteGate");
+
+exports.uploadProfilePicture =
+  guardMediaController(
+    exports.uploadProfilePicture
+  );

@@ -1,4 +1,15 @@
+
+const User = require("../models/User");
+
+const {
+  MediaBusyError,
+  withMediaWrite,
+} = require("./mediaWriteGate");
+
+
 const crypto = require("crypto");
+
+
 const {
   ATTEMPT_STATUS,
   CHALLENGE_INSTRUCTIONS,
@@ -578,15 +589,138 @@ async function adminReviewAttempt({
   return { attemptId: attempt._id, ...payload };
 }
 
+// ==================================================
+// VERIFICATION MEDIA PROTECTION
+// ==================================================
+
+function withGuardedUser(operation) {
+  return async (args) => {
+    if (!args.user?._id) {
+      throw new ServiceError(
+        404,
+        "USER_NOT_FOUND",
+        "User not found"
+      );
+    }
+
+    try {
+      return await withMediaWrite(
+        args.user._id,
+        async () => {
+          const freshUser = await User.findById(
+            args.user._id
+          );
+
+          if (!freshUser) {
+            throw new ServiceError(
+              404,
+              "USER_NOT_FOUND",
+              "User not found"
+            );
+          }
+
+          return await operation({
+            ...args,
+            user: freshUser,
+          });
+        }
+      );
+    } catch (error) {
+      if (error instanceof MediaBusyError) {
+        throw new ServiceError(
+          409,
+          error.code,
+          error.message
+        );
+      }
+
+      throw error;
+    }
+  };
+}
+
+// ==================================================
+// ADMIN REVIEW PROTECTION
+// ==================================================
+
+async function guardedAdminReviewAttempt(args) {
+  const initial = await args.AttemptModel
+    .findById(args.attemptId)
+    .select("userId")
+    .lean();
+
+  if (!initial) {
+    throw new ServiceError(
+      404,
+      "ATTEMPT_NOT_FOUND",
+      "Attempt not found"
+    );
+  }
+
+  try {
+    return await withMediaWrite(
+      initial.userId,
+      async () => {
+        const current = await args.AttemptModel
+          .findById(args.attemptId)
+          .select("userId")
+          .lean();
+
+        if (
+          !current ||
+          String(current.userId) !==
+            String(initial.userId)
+        ) {
+          throw new ServiceError(
+            409,
+            "ATTEMPT_CHANGED",
+            "Verification attempt changed"
+          );
+        }
+
+        return await adminReviewAttempt(args);
+      }
+    );
+  } catch (error) {
+    if (error instanceof MediaBusyError) {
+      throw new ServiceError(
+        409,
+        error.code,
+        error.message
+      );
+    }
+
+    throw error;
+  }
+}
+
+// ==================================================
+// EXPORTS
+// ==================================================
+
 module.exports = {
   ServiceError,
-  startVerification,
-  submitVerification,
+
+  startVerification:
+    withGuardedUser(startVerification),
+
+  submitVerification:
+    withGuardedUser(submitVerification),
+
   getVerificationStatus,
-  updatePreferences,
-  withdrawConsent,
+
+  updatePreferences:
+    withGuardedUser(updatePreferences),
+
+  withdrawConsent:
+    withGuardedUser(withdrawConsent),
+
   revokeIfMainPhotoChanged,
+
   handleProfilePhotoDeleted,
+
   getManualReviewQueue,
-  adminReviewAttempt,
+
+  adminReviewAttempt:
+    guardedAdminReviewAttempt,
 };

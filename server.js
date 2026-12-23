@@ -37,6 +37,7 @@ const authMiddleware =
       rawAuthMiddleware.verifyToken;
 const { createVerificationRouter } = require("./routes/verificationRoutes");
 const { ServiceError } = require("./services/verificationService");
+const { startMediaCleanupWorker } = require("./services/mediaCleanupWorker");
 
 dotenv.config();
 
@@ -61,7 +62,10 @@ app.get("/health", (req, res) => res.send("ok"));
 // ================= MONGODB =================
 mongoose
   .connect(process.env.MONGO_URI)
-  .then(() => console.log("✅ MongoDB Connected!"))
+  .then(() => {
+    console.log("✅ MongoDB Connected!");
+    startMediaCleanupWorker();
+  })
   .catch((err) => console.error("❌ MongoDB error:", err));
 
 // ================= ADMIN MIDDLEWARE (Verification) =================

@@ -1,5 +1,6 @@
 
 const User = require("../models/User");
+const VerificationAttempt = require("../models/VerificationAttempt");
 
 const {
   MediaBusyError,
@@ -302,6 +303,7 @@ async function submitVerification({
     };
     user.verification.status = VERIFICATION_STATUS.IN_REVIEW;
     user.verification.isVerified = false;
+    user.verification.verifiedPhotoId = attempt.targetPhotoId;
     user.verification.activeAttemptId = null;
     user.verification.lastAttemptAt = now;
   } else {
@@ -345,6 +347,14 @@ async function submitVerification({
 async function getVerificationStatus({ user, AttemptModel }) {
   if (!user) {
     throw new ServiceError(404, "USER_NOT_FOUND", "User not found");
+  }
+
+  // Auto-clear stuck IN_REVIEW status if the main photo changed before this fix deployed.
+  if (user.verification?.status === VERIFICATION_STATUS.IN_REVIEW) {
+    await revokeIfMainPhotoChanged({
+      user,
+      AttemptModel: AttemptModel || VerificationAttempt,
+    });
   }
 
   const latestAttempt = await AttemptModel.findOne({ userId: user._id })
@@ -466,15 +476,42 @@ async function withdrawConsent({
 
 /**
  * Photo Binding: poziva se posle SVAKE promene profilePictures (upload, delete, reorder).
- * Ako glavna slika (index 0) nije ona sa kojom je urađena verifikacija,
- * bedž pada i verifikacija kreće ispočetka.
+ * Ako glavna slika (index 0) nije ona sa kojom je urađena ili pokrenuta verifikacija,
+ * bedž / pregled pada i verifikacija kreće ispočetka.
  */
-async function revokeIfMainPhotoChanged({ user, io = null, socketOptions = {} }) {
+async function revokeIfMainPhotoChanged({
+  user,
+  io = null,
+  socketOptions = {},
+  AttemptModel = VerificationAttempt,
+}) {
   const v = user?.verification;
-  if (!v || !v.isVerified) return { revoked: false };
+  if (!v) return { revoked: false };
 
-  if (isMainPhoto(user, v.verifiedPhotoId)) return { revoked: false };
+  const isInReview = v.status === VERIFICATION_STATUS.IN_REVIEW;
+  if (!v.isVerified && !isInReview) return { revoked: false };
 
+  let boundPhotoId = v.verifiedPhotoId || null;
+
+  // Legacy IN_REVIEW records created before verifiedPhotoId was stored on submit.
+  if (!boundPhotoId && isInReview && AttemptModel) {
+    const pendingAttempt = await AttemptModel.findOne({
+      userId: user._id,
+      status: ATTEMPT_STATUS.MANUAL_REVIEW,
+    })
+      .sort({ createdAt: -1 })
+      .select("_id targetPhotoId");
+
+    boundPhotoId = pendingAttempt?.targetPhotoId || null;
+  }
+
+  // If the bound photo is still the main photo, keep current status.
+  if (boundPhotoId && isMainPhoto(user, boundPhotoId)) {
+    return { revoked: false };
+  }
+
+  // If IN_REVIEW has no bound photo AND no pending manual_review attempt exists,
+  // still reset it if we cannot verify it matches the current main photo.
   v.isVerified = false;
   v.status = VERIFICATION_STATUS.REVERIFICATION_REQUIRED;
   v.level = "none";
@@ -482,6 +519,23 @@ async function revokeIfMainPhotoChanged({ user, io = null, socketOptions = {} })
   v.verifiedPhotoId = null;
   v.activeAttemptId = null;
   await user.save();
+
+  if (isInReview && AttemptModel) {
+    await AttemptModel.updateMany(
+      {
+        userId: user._id,
+        status: ATTEMPT_STATUS.MANUAL_REVIEW,
+      },
+      {
+        $set: {
+          status: ATTEMPT_STATUS.EXPIRED,
+          reviewNote: "Main photo changed during review",
+          "reviewAssets.neutralImageBase64": null,
+          "reviewAssets.challengeImageBase64": null,
+        },
+      }
+    );
+  }
 
   emitVerificationUpdate(
     io,

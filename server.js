@@ -206,7 +206,7 @@ function sanitizeVoice(voice, userId) {
 // Kratak tekst za citate, push i preview
 function previewText(type, text) {
   if (type === "gif") return "GIF";
-  if (type === "voice") return "🎤 Glasovna poruka";
+  if (type === "voice") return "🎤 Voice message";
   return String(text || "");
 }
 

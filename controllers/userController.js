@@ -2392,7 +2392,7 @@ exports.getMatchesAndConversations = async (req, res) => {
           lastMessage: {
             text:
               lastMsg.type === "voice"
-                ? "🎤 Glasovna poruka"
+                ? "🎤 Voice message"
                 : lastMsg.text || "...",
 
             type:

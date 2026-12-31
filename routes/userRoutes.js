@@ -76,14 +76,22 @@ router.post('/login', (req, res, next) => {
 router.post(
   '/revenuecat-webhook',
   (req, res, next) => {
-    console.log(
-      `[Ruta] POST /api/user/revenuecat-webhook (od ${req.ip})`
-    );
+    console.log(`[Ruta] POST /api/user/revenuecat-webhook (od ${req.ip})`);
+
+    const got = req.headers.authorization || '';
+    const exp = process.env.REVENUECAT_WEBHOOK_SECRET || '';
+    console.log('[RC DEBUG]', {
+      gotLen: got.length,
+      expLen: exp.length,
+      gotBearer: got.startsWith('Bearer '),
+      expBearer: exp.startsWith('Bearer '),
+      same: got === exp,
+    });
+
     next();
   },
   revenueCatWebhook
 );
-
 /* ===================== SAVE FCM TOKEN ===================== */
 
 router.post('/save-fcm-token', authMiddleware, async (req, res) => {

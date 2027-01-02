@@ -16,6 +16,8 @@ const {
   getMatchesAndConversations,
   getMessages,
   getIncomingLikes,
+  getUnseenSuperLikes,
+  markSuperLikeSeen,
   postMessage,
   unmatchUser,
   reorderProfilePictures,
@@ -402,6 +404,18 @@ router.get(
   '/incoming-likes',
   authMiddleware,
   getIncomingLikes
+);
+
+router.get(
+  '/unseen-super-likes',
+  authMiddleware,
+  getUnseenSuperLikes
+);
+
+router.post(
+  '/unseen-super-likes/seen',
+  authMiddleware,
+  markSuperLikeSeen
 );
 
 /* ===================== MATCHES & UNMATCH ===================== */

@@ -41,6 +41,7 @@ const UserSchema = new Schema(
     superLikesWeekStart: { type: Date, default: null },
     superLikedBy: [{ type: Schema.Types.ObjectId, ref: "User" }],
     unseenSuperLikes: [{ type: Schema.Types.ObjectId, ref: "User" }],
+    seenSuperLikes: [{ type: Schema.Types.ObjectId, ref: "User" }],
 
     // Podaci za "kartice" profila
     bio: { type: String, default: null },

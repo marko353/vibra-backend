@@ -388,6 +388,7 @@ async function finalizeMatch(userId, targetId) {
       likes: otherId,
       superLikedBy: otherId,
       unseenSuperLikes: otherId,
+      seenSuperLikes: otherId,
     },
     ...(isSwiper && {
       $unset: {
@@ -1798,6 +1799,7 @@ exports.swipeAction = async (req, res) => {
             likes: targetUser._id,
             superLikedBy: targetUser._id,
             unseenSuperLikes: targetUser._id,
+            seenSuperLikes: targetUser._id,
           },
           $set: {
             lastSwipe: {
@@ -1918,6 +1920,11 @@ exports.swipeAction = async (req, res) => {
             unseenSuperLikes: user._id,
           }),
         },
+        ...(isSuperLike && {
+          $pull: {
+            seenSuperLikes: user._id,
+          },
+        }),
       }
     );
 
@@ -2223,6 +2230,7 @@ exports.undoSwipe = async (req, res) => {
             likes: user._id,
             superLikedBy: user._id,
             unseenSuperLikes: user._id,
+            seenSuperLikes: user._id,
           },
         }
       );
@@ -2924,7 +2932,7 @@ exports.getIncomingLikes = async (req, res) => {
 exports.getUnseenSuperLikes = async (req, res) => {
   try {
     const user = await User.findById(req.user.id)
-      .select("unseenSuperLikes superLikedBy likes matches blockedUsers")
+      .select("superLikedBy unseenSuperLikes seenSuperLikes likes matches blockedUsers")
       .lean();
 
     if (!user) {
@@ -2933,8 +2941,9 @@ exports.getUnseenSuperLikes = async (req, res) => {
       });
     }
 
-    const unseenIds = (user.unseenSuperLikes || []).filter(Boolean);
-    if (unseenIds.length === 0) {
+    const superLikedList = (user.superLikedBy || []).filter(Boolean);
+    if (superLikedList.length === 0) {
+      console.log(`[UNSEEN SUPER LIKES] user=${req.user.id} superLikedBy=0`);
       return res.json({ superLikes: [] });
     }
 
@@ -2946,28 +2955,32 @@ exports.getUnseenSuperLikes = async (req, res) => {
     const likeSet = new Set(
       (user.likes || []).filter(Boolean).map((id) => id.toString())
     );
-    const superLikedSet = new Set(
-      (user.superLikedBy || []).filter(Boolean).map((id) => id.toString())
+    const seenSet = new Set(
+      (user.seenSuperLikes || []).filter(Boolean).map((id) => id.toString())
     );
     const selfId = user._id.toString();
 
     const orderedValidIds = [];
-    const seen = new Set();
-    for (const id of unseenIds) {
+    const dedup = new Set();
+    for (const id of superLikedList) {
       const s = id.toString();
       if (
-        seen.has(s) ||
+        dedup.has(s) ||
         s === selfId ||
         matchSet.has(s) ||
         blockedSet.has(s) ||
-        !likeSet.has(s) ||
-        !superLikedSet.has(s)
+        seenSet.has(s) ||
+        !likeSet.has(s)
       ) {
         continue;
       }
-      seen.add(s);
+      dedup.add(s);
       orderedValidIds.push(s);
     }
+
+    console.log(
+      `[UNSEEN SUPER LIKES] user=${req.user.id} superLikedBy=${superLikedList.length} seen=${seenSet.size} returning=${orderedValidIds.length}`
+    );
 
     if (orderedValidIds.length === 0) {
       return res.json({ superLikes: [] });
@@ -3013,9 +3026,13 @@ exports.markSuperLikeSeen = async (req, res) => {
 
     await User.updateOne(
       { _id: req.user.id },
-      { $pull: { unseenSuperLikes: fromUserId } }
+      {
+        $addToSet: { seenSuperLikes: fromUserId },
+        $pull: { unseenSuperLikes: fromUserId },
+      }
     );
 
+    console.log(`[MARK SUPER LIKE SEEN] user=${req.user.id} from=${fromUserId}`);
     return res.json({ success: true });
   } catch (err) {
     console.error("[MARK SUPER LIKE SEEN] Greška:", {
@@ -3299,6 +3316,7 @@ async function applyBlock(
             likes: targetUserId,
             superLikedBy: targetUserId,
             unseenSuperLikes: targetUserId,
+            seenSuperLikes: targetUserId,
           },
         },
         { session }
@@ -3318,6 +3336,7 @@ async function applyBlock(
             likes: currentUserId,
             superLikedBy: currentUserId,
             unseenSuperLikes: currentUserId,
+            seenSuperLikes: currentUserId,
           },
         },
         { session }
@@ -3780,6 +3799,7 @@ exports.deleteAccount = async (req, res) => {
           { blockedUsers: userId },
           { superLikedBy: userId },
           { unseenSuperLikes: userId },
+          { seenSuperLikes: userId },
           { discoverRecommendedIds: userId },
           { discoverSameGoalsIds: userId },
           { discoverNewIds: userId },
@@ -3793,6 +3813,7 @@ exports.deleteAccount = async (req, res) => {
           blockedUsers: userId,
           superLikedBy: userId,
           unseenSuperLikes: userId,
+          seenSuperLikes: userId,
           discoverRecommendedIds: userId,
           discoverSameGoalsIds: userId,
           discoverNewIds: userId,
